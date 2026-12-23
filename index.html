@@ -36,7 +36,13 @@
 <section class="card">
   <h2><span class="n">1</span> Choose your disc image</h2>
   <p>You need your own copy of <b>Prince of Persia: Warrior Within</b> for the <b>original Xbox</b>, as an
-    <code>.iso</code> file. Both the small kind (XISO) and a full disc image (redump) work.</p>
+    <code>.iso</code> file. The supported version is:</p>
+  <p class="version">Prince of Persia - Warrior Within<br>(USA, Europe) (En,Fr,De,Es,It)</p>
+  <ul>
+    <li>Both kinds of image work: the small one (<b>XISO</b>, about 2.8 GB) and the full disc (<b>redump</b>, about 7 GB).</li>
+    <li>The name of your file doesn't matter. The installer checks the game inside and tells you if it's a different version.</li>
+    <li>PlayStation 2, GameCube, PC and Xbox 360 versions don't work.</li>
+  </ul>
   <div class="pick" id="pick">
     <input type="file" id="iso" accept=".iso,.xiso">
     <label class="btn steel" for="iso">Choose disc image</label>
@@ -79,19 +85,32 @@
 
 <section class="card">
   <h2><span class="n">4</span> Start the game</h2>
+  <h3>Recommended: an icon on the HOME screen, with Sphaira</h3>
+  <p>You do this once. After that, you start Warrior Within like any other game.</p>
   <ol>
-    <li>Hold <kbd>R</kbd> while you start any installed game, and keep holding it until the Homebrew Menu opens.
-      Opened this way, the game gets the full memory it needs.</li>
+    <li>Open <b>Sphaira</b> on your Switch and go to its <b>Homebrew</b> list.</li>
+    <li>Highlight <b>Warrior Within</b> and press <kbd>X</kbd> for <b>Options</b>.</li>
+    <li>Choose <b>Install Forwarder</b>. If Sphaira says installing is turned off, turn it on when it asks.</li>
+    <li>On the <b>Forwarder Creation</b> screen, go to <b>Address Space</b> and press <kbd>A</kbd> to change
+      <b>36-bit (Default)</b> to <b>39-bit</b>. Leave everything else as it is.</li>
+    <li>Choose <b>Create Forwarder</b> and wait until it's done.</li>
+    <li>Go to the HOME screen and start the new <b>Warrior Within</b> icon.</li>
+  </ol>
+  <p class="warn"><b>Don't skip the 39-bit setting,</b> and don't rename or move <code>WarriorWithin.nro</code> afterwards, or
+    the icon stops working.</p>
+  <p class="note">Sphaira warns that installed apps can get a console banned from Nintendo's online services. Use an
+    emuMMC that stays offline.</p>
+
+  <h3>Or: start it from the Homebrew Menu</h3>
+  <ol>
+    <li>Hold <kbd>R</kbd> while you start any installed game, and keep holding it until the Homebrew Menu opens.</li>
     <li>Choose <b>Warrior Within</b>.</li>
-    <li>Wait for the first start. It prepares the game's shaders once, with a progress bar, and takes
-      <b>about 7 minutes</b>. Later starts skip it.</li>
   </ol>
   <p class="note">Don't open the Homebrew Menu from the album for this game: there isn't enough memory that way, and it
     stops with a message.</p>
-  <h3>Optional: an icon on the HOME screen</h3>
-  <p>You can also use <b>Sphaira</b> to make a <b>39-bit forwarder</b> for <code>WarriorWithin.nro</code>. Then you start the
-    game from its own icon, without holding <kbd>R</kbd>. Don't rename or move the file afterwards, or the icon stops
-    working.</p>
+
+  <h3>The first start takes about 7 minutes</h3>
+  <p>The game prepares its shaders once, with a progress bar. Let it finish. Later starts skip it.</p>
 </section>
 
 <section class="card">
@@ -109,14 +128,19 @@
     </tbody>
   </table>
   <h3>Buttons</h3>
-  <p>The buttons sit where they do on an Xbox controller:</p>
   <table>
-    <thead><tr><th scope="col">Switch</th><th scope="col">Xbox</th></tr></thead>
+    <thead><tr><th scope="col">Switch</th><th scope="col">Xbox</th><th scope="col">In the game</th></tr></thead>
     <tbody>
-      <tr><td><kbd>B</kbd> <kbd>A</kbd> <kbd>Y</kbd> <kbd>X</kbd></td><td>A, B, X, Y</td></tr>
-      <tr><td><kbd>ZL</kbd> <kbd>ZR</kbd></td><td>Left and right trigger</td></tr>
-      <tr><td><kbd>L</kbd> <kbd>R</kbd></td><td>White, Black</td></tr>
-      <tr><td><kbd>+</kbd> <kbd>−</kbd></td><td>Start, Back</td></tr>
+      <tr><td><kbd>B</kbd></td><td>A</td><td>Jump, roll</td></tr>
+      <tr><td><kbd>Y</kbd></td><td>X</td><td>Attack</td></tr>
+      <tr><td><kbd>X</kbd></td><td>Y</td><td>Second weapon, grab</td></tr>
+      <tr><td><kbd>A</kbd></td><td>B</td><td>Pick up or throw a weapon, climb down</td></tr>
+      <tr><td><kbd>ZR</kbd></td><td>RT</td><td>Wall run, push and pull, drink water; block in a fight</td></tr>
+      <tr><td><kbd>ZL</kbd></td><td>LT</td><td>Hold to rewind time, tap for slow motion</td></tr>
+      <tr><td><kbd>L</kbd></td><td>LB</td><td>First-person view</td></tr>
+      <tr><td><kbd>R</kbd></td><td>RB</td><td>Landscape view</td></tr>
+      <tr><td><kbd>+</kbd></td><td>Start</td><td>Pause</td></tr>
+      <tr><td><kbd>−</kbd></td><td>Back</td><td>Map</td></tr>
     </tbody>
   </table>
 </section>
@@ -125,8 +149,16 @@
   <h2>If something goes wrong</h2>
   <details>
     <summary>“This is not the supported Warrior Within disc”</summary>
-    <p>Only one retail version for the original Xbox is supported so far. PlayStation 2, GameCube, PC and Xbox 360
-      versions don't work. If yours is an original Xbox disc, please report it with the code shown in the message.</p>
+    <p>Only <b>Prince of Persia - Warrior Within (USA, Europe) (En,Fr,De,Es,It)</b> for the original Xbox is supported so
+      far. A changed or patched copy doesn't work either. If yours is another original Xbox version, please report it with
+      the code shown in the message.</p>
+    <p>For checking by hand, the SHA-256 of <code>default.xbe</code> must be
+      <code>8747a4104eb359dc76c410770fa2f3f64b547077a26e8ea308b2bccfc964599c</code>.</p>
+  </details>
+  <details>
+    <summary>The HOME screen icon shows an error</summary>
+    <p>Delete the icon and make it again, and check that <b>Address Space</b> says <b>39-bit</b>. The game must be at
+      <code>switch/reWW/WarriorWithin.nro</code>, with no space in the file name.</p>
   </details>
   <details>
     <summary>The game says it needs title mode</summary>

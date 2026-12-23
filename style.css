@@ -55,12 +55,14 @@ h1 { font: 700 clamp(1.65rem, 5.4vw, 2.2rem)/1.15 var(--display); margin: 0 0 .6
 h2 { font: 700 1.38rem/1.25 var(--display); margin: 0 0 .75rem; display: flex; gap: .65rem; align-items: baseline; }
 h2 .n { color: var(--blood-lit); font-size: 1.7rem; line-height: 1; min-width: 1.1rem; }
 h3 { font: 700 1.08rem/1.3 var(--display); color: var(--bronze); margin: 1.3rem 0 .4rem; }
+h2 + h3 { margin-top: .2rem; }
 p { margin: 0 0 .8rem; } .card > :last-child { margin-bottom: 0; }
 ol, ul { padding-left: 1.35rem; margin: 0 0 .8rem; } li { margin: .35rem 0; }
 li::marker { color: var(--bronze); }
 code, kbd { font: .9em var(--mono); background: var(--inset); border: 1px solid rgba(255, 255, 255, .1); border-radius: 3px; padding: .08em .38em; overflow-wrap: anywhere; }
 kbd { font-family: var(--body); font-weight: 650; }
 pre { font: .84rem/1.55 var(--mono); background: var(--inset); border-left: 3px solid var(--blood); padding: .8rem 1rem; margin: 0 0 .8rem; overflow-x: auto; }
+.version { border: 1px solid var(--edge); background: var(--inset); padding: .7rem 1rem; font: 700 1.08rem/1.4 var(--display); }
 .note { color: var(--ash); font-size: .94rem; }
 .warn { border-left: 3px solid var(--blood-lit); padding: .1rem 0 .1rem .85rem; }
 

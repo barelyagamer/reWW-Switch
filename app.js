@@ -118,9 +118,9 @@ async function install(isoFile) {
     if (!xbe) throw new Error('No default.xbe on this disc: is it Prince of Persia: Warrior Within for the Xbox?');
     const hash = await sha256(await readFile(vol, xbe));
     if (hash !== RETAIL_XBE_SHA256)
-      throw new Error('This is not the supported Warrior Within disc (Xbox, retail). ' +
-        'default.xbe SHA-256 ' + hash + '. Other versions are not supported yet.');
-    note('Warrior Within (Xbox retail) confirmed.', 'ok');
+      throw new Error('This is not the supported Warrior Within disc. Supported: Prince of Persia - Warrior Within ' +
+        '(USA, Europe) (En,Fr,De,Es,It) for the original Xbox. Your default.xbe has SHA-256 ' + hash + '.');
+    note('Warrior Within for Xbox (USA, Europe) confirmed.', 'ok');
 
     const manifest = await (await fetch('./payload/manifest.json', { cache: 'no-cache' })).json();
     note(`Warrior Within port ${manifest.version}: ${manifest.files.length} port files to add.`);
