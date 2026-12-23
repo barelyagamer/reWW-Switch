@@ -4,54 +4,166 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Warrior Within installer for Nintendo Switch</title>
-<style>
-  :root { color-scheme: light dark; --accent: #c2410c; }
-  body { font: 16px/1.5 system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
-  h1 { font-size: 1.6rem; margin-bottom: .25rem; }
-  .sub { opacity: .75; margin-top: 0; }
-  ol.steps li { margin: .4rem 0; }
-  .card { border: 1px solid #8884; border-radius: 10px; padding: 1rem 1.25rem; margin: 1.25rem 0; }
-  button { font: inherit; padding: .6rem 1.4rem; border-radius: 8px; border: 0; background: var(--accent); color: #fff; cursor: pointer; }
-  button:disabled { opacity: .45; cursor: default; }
-  progress { width: 100%; height: 14px; }
-  #log { padding-left: 1.2rem; font-size: .92rem; }
-  #log .ok { color: #15803d; } #log .err { color: #dc2626; font-weight: 600; }
-  @media (prefers-color-scheme: dark) { #log .ok { color: #4ade80; } #log .err { color: #f87171; } }
-  small { opacity: .7; }
-</style>
+<meta name="description" content="Turn your own Xbox disc of Prince of Persia: Warrior Within into a ready-to-copy package for the Nintendo Switch. Everything runs in your browser.">
+<meta name="theme-color" content="#0c0b0b">
+<meta property="og:title" content="Warrior Within installer for Nintendo Switch">
+<meta property="og:description" content="Turn your own Xbox disc into a ready-to-copy package for the Switch. Everything runs in your browser.">
+<meta property="og:image" content="https://barelyagamer.github.io/reWW-Switch/art/share.jpg">
+<meta property="og:url" content="https://barelyagamer.github.io/reWW-Switch/">
+<link rel="icon" type="image/png" href="./art/icon-64.png">
+<link rel="apple-touch-icon" href="./art/icon-180.png">
+<link rel="stylesheet" href="./style.css">
 </head>
 <body>
-<h1>Warrior Within installer</h1>
-<p class="sub">Prince of Persia: Warrior Within (Xbox) for Nintendo Switch homebrew</p>
+<div class="page">
 
-<div class="card">
-  <ol class="steps">
-    <li>Pick your own disc image of <b>Prince of Persia: Warrior Within</b> for the original Xbox
-      (<code>.iso</code>, either an XISO or a full redump image). You need about 6 GB free on this
-      computer and 8 GB on the SD card.</li>
-    <li>Press <b>Create zip</b> and choose where to save it. Your disc is read here, in this
-      browser: nothing is uploaded.</li>
-    <li>Unzip <code>WarriorWithin-switch.zip</code> and copy its <code>switch</code> folder to the root of
-      your SD card. If your computer asks, choose <b>Merge</b>, not Replace: Replace would delete your other
-      homebrew.</li>
-    <li>Hold <b>R</b> while you start any installed game, so the Homebrew Menu opens with full memory, then
-      start <b>Warrior Within</b>. (From the album there is not enough memory.) The first start prepares the
-      game once, with a progress bar, and takes about 7 minutes. Later starts skip it.</li>
-    <li>In the game, press <b>Minus + Plus</b> together for the settings: FPS counter, frame cap, resolution
-      and cheats.</li>
-  </ol>
-  <p><input type="file" id="iso" accept=".iso,.xiso"></p>
-  <p><button id="go" disabled>Create zip</button></p>
-  <progress id="bar" value="0" max="1"></progress>
+<header class="hero">
+  <img class="cover" src="./art/cover.webp" width="1350" height="1350" alt="Prince of Persia: Warrior Within cover art: the Prince with two bloodied swords">
+  <div class="intro">
+    <h1>Install Warrior Within on your Nintendo Switch</h1>
+    <p>Pick your own Xbox disc image and this page builds a package that is ready for your SD card.
+      Everything happens in this browser: nothing is uploaded.</p>
+    <ul class="links">
+      <li><a href="https://github.com/barelyagamer/reWW-Switch">Source and credits</a></li>
+      <li><a href="https://github.com/barelyagamer/reWW-Switch/issues">Report a problem</a></li>
+      <li><a href="https://www.youtube.com/@barelyagamer1">Barely A Gamer on YouTube</a></li>
+    </ul>
+  </div>
+</header>
+
+<main class="steps">
+
+<section class="card">
+  <h2><span class="n">1</span> Choose your disc image</h2>
+  <p>You need your own copy of <b>Prince of Persia: Warrior Within</b> for the <b>original Xbox</b>, as an
+    <code>.iso</code> file. Both the small kind (XISO) and a full disc image (redump) work.</p>
+  <div class="pick" id="pick">
+    <input type="file" id="iso" accept=".iso,.xiso">
+    <label class="btn steel" for="iso">Choose disc image</label>
+    <span id="picked">Nothing chosen yet.</span>
+  </div>
+  <p class="note">Free space you need: about 6 GB on this computer and about 8 GB on the SD card. Your Switch needs
+    custom firmware (Atmosphère) with the Homebrew Menu.</p>
+</section>
+
+<section class="card">
+  <h2><span class="n">2</span> Create the zip</h2>
+  <p>Press the button and choose where to save <code>WarriorWithin-switch.zip</code>. Keep this tab open until
+    it says <b>Done</b>.</p>
+  <button class="btn" id="go" disabled>Create zip</button>
+  <progress id="bar" value="0" max="1" aria-label="Progress"></progress>
   <div id="pct"></div>
-  <ul id="log"></ul>
-</div>
+  <ul id="log" aria-live="polite"></ul>
+</section>
 
-<p><small>The zip also has the shaders already built for the Switch, so the game does not pause to
-build them while you play. No game files are on this site: the installer only copies the disc you
-provide. Prince of Persia: Warrior Within is © Ubisoft. Nintendo Switch is a trademark of Nintendo.
-This project is not affiliated with either.
-Source code, credits and help: <a href="https://github.com/barelyagamer/reWW-Switch">reWW-Switch on GitHub</a>.</small></p>
+<section class="card">
+  <h2><span class="n">3</span> Copy it to your SD card</h2>
+  <ol>
+    <li>Turn the Switch off, put its SD card in your computer, and unzip <code>WarriorWithin-switch.zip</code>.</li>
+    <li>Copy the <code>switch</code> folder from the zip to the root of the SD card.</li>
+    <li>Eject the card safely and put it back in the Switch.</li>
+  </ol>
+  <p class="warn"><b>If your computer asks, choose Merge, not Replace.</b> Replace would delete the other homebrew
+    in your <code>switch</code> folder.</p>
+  <p>The card should then look like this:</p>
+<pre>SD card
+└── switch
+    └── reWW
+        ├── WarriorWithin.nro
+        ├── shadercache
+        └── game
+            ├── default.xbe
+            ├── prince.bf
+            └── MEDIA, MENU, SOUND, VIDEO …</pre>
+</section>
+
+<section class="card">
+  <h2><span class="n">4</span> Start the game</h2>
+  <ol>
+    <li>Hold <kbd>R</kbd> while you start any installed game, and keep holding it until the Homebrew Menu opens.
+      Opened this way, the game gets the full memory it needs.</li>
+    <li>Choose <b>Warrior Within</b>.</li>
+    <li>Wait for the first start. It prepares the game's shaders once, with a progress bar, and takes
+      <b>about 7 minutes</b>. Later starts skip it.</li>
+  </ol>
+  <p class="note">Don't open the Homebrew Menu from the album for this game: there isn't enough memory that way, and it
+    stops with a message.</p>
+</section>
+
+<section class="card">
+  <h2>Controls and settings</h2>
+  <p>Press <kbd>−</kbd> and <kbd>+</kbd> together in the game to open the settings menu. Up and Down choose a row,
+    <kbd>A</kbd> changes it, <kbd>B</kbd> closes the menu.</p>
+  <table>
+    <thead><tr><th scope="col">Setting</th><th scope="col">Choices</th></tr></thead>
+    <tbody>
+      <tr><td>FPS counter</td><td>On, Off (default)</td></tr>
+      <tr><td>Frame cap</td><td>30, 59 or 60 FPS</td></tr>
+      <tr><td>Resolution</td><td>480p, 540p, 720p (default)</td></tr>
+      <tr><td>Infinite health</td><td>On, Off</td></tr>
+      <tr><td>Infinite sand</td><td>On, Off</td></tr>
+    </tbody>
+  </table>
+  <h3>Buttons</h3>
+  <p>The buttons sit where they do on an Xbox controller:</p>
+  <table>
+    <thead><tr><th scope="col">Switch</th><th scope="col">Xbox</th></tr></thead>
+    <tbody>
+      <tr><td><kbd>B</kbd> <kbd>A</kbd> <kbd>Y</kbd> <kbd>X</kbd></td><td>A, B, X, Y</td></tr>
+      <tr><td><kbd>ZL</kbd> <kbd>ZR</kbd></td><td>Left and right trigger</td></tr>
+      <tr><td><kbd>L</kbd> <kbd>R</kbd></td><td>White, Black</td></tr>
+      <tr><td><kbd>+</kbd> <kbd>−</kbd></td><td>Start, Back</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h2>If something goes wrong</h2>
+  <details>
+    <summary>“This is not the supported Warrior Within disc”</summary>
+    <p>Only one retail version for the original Xbox is supported so far. PlayStation 2, GameCube, PC and Xbox 360
+      versions don't work. If yours is an original Xbox disc, please report it with the code shown in the message.</p>
+  </details>
+  <details>
+    <summary>The game says it needs title mode</summary>
+    <p>The Homebrew Menu was opened from the album. Close it, then hold <kbd>R</kbd> while you start an installed game.</p>
+  </details>
+  <details>
+    <summary>Warrior Within isn't in the Homebrew Menu</summary>
+    <p>Check that the file is at <code>switch/reWW/WarriorWithin.nro</code> on the SD card. Keep both names as they are,
+      and keep only that one <code>.nro</code> file in the folder.</p>
+  </details>
+  <details>
+    <summary>The frame rate drops</summary>
+    <p>It runs at 60 FPS most of the time and can dip to the low 50s for a few seconds in heavy places, such as the big
+      ship fight at the beginning. A lower resolution in the settings menu can help.</p>
+  </details>
+  <details>
+    <summary>The game stops, or something looks wrong</summary>
+    <p>The later levels haven't all been tested yet, so reports help.
+      <a href="https://github.com/barelyagamer/reWW-Switch/issues">Open an issue</a>, say where in the game it happened, and
+      attach the newest file from <code>switch/reWW/logs</code>.</p>
+  </details>
+  <details>
+    <summary>Where are my saves?</summary>
+    <p>In <code>switch/reWW/saves</code> on the SD card. Copy that folder somewhere safe before you delete the game or
+      change the card.</p>
+  </details>
+</section>
+
+</main>
+
+<footer>
+  <p>Ported by Barely A Gamer, based on <a href="https://github.com/FulGerNet/rePOP">reWW / reSOT by FulGerNet</a>.
+    Installer modelled on <a href="https://github.com/StevensND/nfsmw-nx-installer">nfsmw-nx-installer</a> by StevensND.</p>
+  <p>Prince of Persia and Prince of Persia: Warrior Within are trademarks of Ubisoft Entertainment. The cover artwork and logo
+    are © Ubisoft Entertainment. All rights reserved. This is an unofficial fan project, not affiliated with or endorsed
+    by Ubisoft, Nintendo or Microsoft. Nintendo Switch is a trademark of Nintendo; Xbox is a trademark of Microsoft.</p>
+  <p>This site does not host disc images or game data. Your disc image is read only inside your browser, is never uploaded,
+    and its files are copied straight into the zip on your computer. You need your own legally obtained copy of the game.</p>
+</footer>
+
+</div>
 <script type="module" src="./app.js"></script>
 </body>
 </html>

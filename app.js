@@ -99,7 +99,11 @@ async function fetchChecked(path, want) {
 
 async function install(isoFile) {
   $('go').disabled = true;
+  $('iso').disabled = true;
+  $('pick').classList.add('busy');
   $('log').textContent = '';
+  $('bar').value = 0;
+  $('pct').textContent = '';
   const report = [];
   const note = (m, cls) => { log(m, cls); report.push(m); };
   let sink = null;
@@ -150,18 +154,25 @@ async function install(isoFile) {
     await zip.add('switch/reWW/INSTALL-REPORT.txt', readme, tick);
     await zip.close();
     $('bar').value = 1;
-    note('Done. Unzip it to the root of your SD card.', 'ok');
+    note('Done. Now follow step 3 to copy it to your SD card.', 'ok');
   } catch (e) {
     if (sink && sink.abort) { try { await sink.abort(); } catch (_) {} }
     if (e && e.name === 'AbortError') { note('Cancelled.'); return; }
     note(e.message || String(e), 'err');
     console.error(e);
   } finally {
+    $('iso').disabled = false;
+    $('pick').classList.remove('busy');
     $('go').disabled = !$('iso').files.length;
   }
 }
 
-$('iso').addEventListener('change', () => { $('go').disabled = !$('iso').files.length; });
+$('iso').addEventListener('change', () => {
+  const f = $('iso').files[0];
+  $('go').disabled = !f;
+  $('picked').textContent = f ? `${f.name} (${mb(f.size)})` : 'Nothing chosen yet.';
+  $('picked').className = f ? 'set' : '';
+});
 $('go').addEventListener('click', () => install($('iso').files[0]));
 if (!window.showSaveFilePicker && !('serviceWorker' in navigator))
   log('This browser cannot save large files. Use Chrome, Edge, Firefox or Safari.', 'err');

@@ -21,6 +21,11 @@ What it does:
 No game files are on the site or in this repository. This branch (`gh-pages`) is the site itself; the source
 of the port and all credits are on the [`main`](../../tree/main) branch.
 
+## Look
+
+`style.css`, with the game's cover in `art/`. The cover artwork and logo are © Ubisoft Entertainment and are not covered by
+this repository's licence.
+
 ## Making a release payload
 
 ```
