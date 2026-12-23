@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warrior Within installer for Nintendo Switch</title>
+<style>
+  :root { color-scheme: light dark; --accent: #c2410c; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.6rem; margin-bottom: .25rem; }
+  .sub { opacity: .75; margin-top: 0; }
+  ol.steps li { margin: .4rem 0; }
+  .card { border: 1px solid #8884; border-radius: 10px; padding: 1rem 1.25rem; margin: 1.25rem 0; }
+  button { font: inherit; padding: .6rem 1.4rem; border-radius: 8px; border: 0; background: var(--accent); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  progress { width: 100%; height: 14px; }
+  #log { padding-left: 1.2rem; font-size: .92rem; }
+  #log .ok { color: #15803d; } #log .err { color: #dc2626; font-weight: 600; }
+  @media (prefers-color-scheme: dark) { #log .ok { color: #4ade80; } #log .err { color: #f87171; } }
+  small { opacity: .7; }
+</style>
+</head>
+<body>
+<h1>Warrior Within installer</h1>
+<p class="sub">Prince of Persia: Warrior Within (Xbox) for Nintendo Switch homebrew</p>
+
+<div class="card">
+  <ol class="steps">
+    <li>Pick your own disc image of <b>Prince of Persia: Warrior Within</b> for the original Xbox
+      (<code>.iso</code>, either an XISO or a full redump image). You need about 6 GB free on this
+      computer and 8 GB on the SD card.</li>
+    <li>Press <b>Create zip</b> and choose where to save it. Your disc is read here, in this
+      browser: nothing is uploaded.</li>
+    <li>Unzip <code>WarriorWithin-switch.zip</code> and copy its <code>switch</code> folder to the root of
+      your SD card. If your computer asks, choose <b>Merge</b>, not Replace: Replace would delete your other
+      homebrew.</li>
+    <li>Hold <b>R</b> while you start any installed game, so the Homebrew Menu opens with full memory, then
+      start <b>Warrior Within</b>. (From the album there is not enough memory.) The first start prepares the
+      game once, with a progress bar, and takes about 7 minutes. Later starts skip it.</li>
+    <li>In the game, press <b>Minus + Plus</b> together for the settings: FPS counter, frame cap, resolution
+      and cheats.</li>
+  </ol>
+  <p><input type="file" id="iso" accept=".iso,.xiso"></p>
+  <p><button id="go" disabled>Create zip</button></p>
+  <progress id="bar" value="0" max="1"></progress>
+  <div id="pct"></div>
+  <ul id="log"></ul>
+</div>
+
+<p><small>The zip also has the shaders already built for the Switch, so the game does not pause to
+build them while you play. No game files are on this site: the installer only copies the disc you
+provide. Prince of Persia: Warrior Within is © Ubisoft. Nintendo Switch is a trademark of Nintendo.
+This project is not affiliated with either.
+Source code, credits and help: <a href="https://github.com/barelyagamer/reWW-Switch">reWW-Switch on GitHub</a>.</small></p>
+<script type="module" src="./app.js"></script>
+</body>
+</html>
