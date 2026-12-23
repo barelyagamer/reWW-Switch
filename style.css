@@ -74,6 +74,9 @@ pre { font: .84rem/1.55 var(--mono); background: var(--inset); border-left: 3px 
 .btn:disabled { background: #3a3331; color: #a69d95; cursor: not-allowed; }
 .btn.steel { background: linear-gradient(#5b5653, #3b3735); }
 .btn.steel:hover { background: linear-gradient(#716b67, #4a4542); }
+.btn.watch { color: #fff; text-decoration: none; text-shadow: none; padding-left: 1.35rem; }
+.btn.watch::before { content: ""; display: inline-block; width: .72em; height: .86em; margin-right: .6em; vertical-align: -.06em; background: currentColor; clip-path: polygon(0 0, 100% 50%, 0 100%); }
+.btn.watch:hover { background: linear-gradient(#dc3a35, #b91d1f); }
 .pick { position: relative; display: flex; flex-wrap: wrap; gap: .7rem 1rem; align-items: center; margin-bottom: .9rem; }
 .pick input { position: absolute; opacity: 0; width: 1px; height: 1px; }
 .pick input:focus-visible + .btn { background: linear-gradient(#8a827d, #5b5552); }
