@@ -410,6 +410,19 @@ set(RESOT_HLE_RENAMES "xdk/xdk_0002.c:sub_00480326" "xdk/xdk_0002.c:sub_00480280
 # does not touch, so callers keep syncing only that body's set. tools/rename_def.py renames
 # the definition alone: calls from the same file reach the native routine too.
 set(RESOT_NATIVE_RENAMES "xdk/libc/libc_0003.c:sub_004893DE" "xdk/libc/libc_0003.c:sub_00489527" "sound/sound_0002.c:sub_000DE040" "unsorted/unsorted_0003.c:sub_000585F0" "unsorted/unsorted_0010.c:sub_003A3F70" "unsorted/unsorted_0006.c:sub_000A65D0" "xdk/libc/libc_0003.c:sub_004894DC" "xdk/libc/libc_0003.c:sub_00489A33" "xdk/libc/libc_0003.c:sub_0048929F" "unsorted/unsorted_0007.c:sub_000B4240" "unsorted/unsorted_0003.c:sub_0005F890" "sound/sound_0000.c:sub_000BF750" "_ext/d3d8_0000.c:sub_00490360" "_ext/d3d8_0000.c:sub_00490510" "unsorted/unsorted_0010.c:sub_003A7B50" "sound/sound_0002.c:sub_000DDBE0" "main/main_0004.c:sub_0004E280" "main/main_0004.c:sub_00048B20" "sound/sound_0002.c:sub_000DE7F0")
+# RE-WW: game language hook (target_hooks.c). Find the lifted file that defines it.
+file(GLOB_RECURSE lang_files RELATIVE "${GAME_DIR}/gen" "${GAME_DIR}/gen/*.c")
+set(lang_found "")
+foreach(f ${lang_files})
+    file(STRINGS "${GAME_DIR}/gen/${f}" hit REGEX "^void sub_00031510\\(void\\)$")
+    if(hit)
+        set(lang_found "${f}")
+    endif()
+endforeach()
+if(NOT lang_found OR NOT RESOT_LOCALIZE_REGS)
+    message(FATAL_ERROR "Language hook: needs sub_00031510 in gen/ and RESOT_LOCALIZE_REGS=ON")
+endif()
+list(APPEND RESOT_NATIVE_RENAMES "${lang_found}:sub_00031510")
 # reWW (2026-12-14): native routines in the MMIO-rewritten Direct3D copy
 # (localized/_ext/<file>), source/xbox-retail/target_hooks.c.
 set(RESOT_HLE_EXT_RENAMES "d3d8_0000.c:sub_00492330" "d3d8_0001.c:sub_0049AD90" "d3d8_0000.c:sub_00493F80")

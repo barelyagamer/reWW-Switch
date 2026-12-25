@@ -1264,3 +1264,26 @@ void sub_0047E911(void)
     g_ecx = seed;
     g_esp += 4u;
 }
+
+#if defined(__SWITCH__)
+/* RE-WW (Switch): game language. sub_00031510 fills the console description
+ * at esi (0x0093F64C): +4 is the game's language (0 English, 1 French,
+ * 2 Spanish, 3 Italian, 4 German). On an NTSC console it only accepts French
+ * and Spanish, so write the language chosen in resot-options.ini after it.
+ * The PAL flag (+0x10) and video settings are left alone. */
+extern void sub_00031510_gen(void);
+extern int resot_game_language(void);
+void sub_00031510(void)
+{
+    uint32_t info = g_esi, language;
+    sub_00031510_gen();
+    switch (resot_game_language()) {   /* Xbox language ID -> game's number */
+    case 3:  language = 4; break;      /* German */
+    case 4:  language = 1; break;      /* French */
+    case 5:  language = 2; break;      /* Spanish */
+    case 6:  language = 3; break;      /* Italian */
+    default: language = 0; break;      /* English */
+    }
+    GMEM32(info + 4u) = language;
+}
+#endif
