@@ -293,7 +293,9 @@ static double probe_ns(uintptr_t base, uint32_t pages)
     uint32_t x = 0x12345u, v = 0, per = PROBE_LINES / pages;
     for (uint32_t i = 0; i < PROBE_LINES; i++) {
         uint32_t pg = i % pages, k = i / pages;
-        off[i] = pg * (uint32_t)NX_PAGE + ((pg * 7u + k * (64u / per)) % 64u) * 64u;
+        /* (reT2T: the line inside the page from a hash. pg * 7 put 4096 lines on 64 of the L2 cache's 2048 sets, so the many
+         * pages always missed the cache, 150 ns with any page size, and the test said nothing.) */
+        off[i] = pg * (uint32_t)NX_PAGE + (((pg * 2654435761u >> 26) + k * (64u / per)) % 64u) * 64u;
     }
     for (uint32_t i = PROBE_LINES - 1; i > 0; i--) {
         x = x * 1103515245u + 12345u;

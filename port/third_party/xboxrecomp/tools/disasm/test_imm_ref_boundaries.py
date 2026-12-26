@@ -42,3 +42,18 @@ def test_virtual_dispatch_thunk_can_realign_an_overlapping_sweep():
     assert det.engine.instruction_covering(target) is not None
     det._pass_imm_ref_targets([sec])
     assert target in det._candidates
+
+def test_number_inside_a_routine_accepted_in_the_same_pass():
+    # reT2T 0x0006A8A0: xorps xmm0,xmm0 / movss xmm1,[0x58562c] / ret, its own address and the one of
+    # the 57 (push edi) inside the xorps both taken as immediates. Only the first is a routine.
+    body = bytes.fromhex('0f57c0f30f100d2c565800c3')
+    data = (b'\xb8' + struct.pack('<I', BASE + 16) + b'\xb8' + struct.pack('<I', BASE + 17) + b'\xc3' + b'\x90'*5 + body)
+    engine, section = _engine(BASE, data)
+    engine.image.read_bytes_at_va = lambda addr, size: data[addr-BASE:addr-BASE+size]
+    for insn in engine._cs.disasm(data[:16], BASE):
+        engine.instructions[insn.address] = engine._classify_instruction(insn)
+    engine.probes_as_prologue = lambda addr: addr == BASE + 17
+    det = FunctionDetector(engine, engine.image, None, None)
+    det._pass_imm_ref_targets([section])
+    assert BASE + 16 in det._candidates
+    assert BASE + 17 not in det._candidates

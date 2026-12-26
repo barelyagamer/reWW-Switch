@@ -25,6 +25,28 @@ import re
 import struct
 import sys
 
+
+def open_if_changed(path):
+    """Like open(path, "w"), but the file keeps its time when its contents stay the same: the build then skips what depends on it."""
+    import io
+    class F(io.StringIO):
+        def close(self):
+            if not self.closed:
+                new = self.getvalue()
+                try:
+                    with open(path) as f:
+                        same = f.read() == new
+                except OSError:
+                    same = False
+                if not same:
+                    with open(path, "w") as f:
+                        f.write(new)
+            super().close()
+        def __exit__(self, *a):
+            self.close()
+    return F()
+
+
 FUNC = re.compile(r"^void (sub_[0-9A-Fa-f]+)(_gen)?\(void\)\s*$")
 XMM = re.compile(r"\bxmm([0-7])\b")
 LABEL = re.compile(r"^(loc_[0-9A-Fa-f]+): ?;")
@@ -712,7 +734,7 @@ def main():
             elif c in out and out[c] | v != out[c]:
                 out[c] |= v
                 todo.add(c)
-    with open(out_path, "w") as o:
+    with open_if_changed(out_path) as o:
         for n in sorted(use):
             o.write("%s %x %x %x %x\n" % (n, use[n], mod[n], must[n], out[n]))
         o.write("%s %x %x %x %x\n" % (IND, *ind))

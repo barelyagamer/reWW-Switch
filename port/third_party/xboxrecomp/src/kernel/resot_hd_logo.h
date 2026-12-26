@@ -12,7 +12,10 @@
  * exact hash is known (RESOT_HD_LOGO_HASH), and the image must be white too. */
 #ifndef RESOT_HD_LOGO_INCLUDED
 #define RESOT_HD_LOGO_INCLUDED
-#if defined(__has_include)
+/* RE-T2T: off under REWW_RUNTIME: the image is The Sands of Time's logo, and the
+ * loose comparison took three 256x64 textures of The Two Thrones for it (boot23:
+ * the first level's horizon showed that logo). */
+#if defined(__has_include) && !(defined(REWW_RUNTIME) && REWW_RUNTIME)
 #if RESOT_RUNTIME_RETAIL
 #if __has_include("../../../../game/resot_hd_logo_xbox_retail.h")
 #include "../../../../game/resot_hd_logo_xbox_retail.h"

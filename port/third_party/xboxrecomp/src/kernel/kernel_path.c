@@ -645,8 +645,22 @@ static void android_partition_images(void)
         if (p == 0)
             ok = fseek(f, 0x800, SEEK_SET) == 0 &&
                  fwrite(sector, 1, sizeof sector, f) == sizeof sector;
+#if defined(__SWITCH__)
+        else {      /* reT2T: small, see xbox_PartitionImageSize (kernel_file.c); what an earlier version took of the memory card is given back. The game
+                     * itself writes no more than the first 120 KB (an empty volume's head and table); its files are ordinary folders and files. */
+            const off_t keep = 1024 * 1024;
+            off_t was;
+            ok = fseek(f, 0, SEEK_END) == 0 && (was = ftello(f)) >= 0;
+            if (ok && was > keep) {
+                ok = ftruncate(fileno(f), keep) == 0;
+                fprintf(stderr, "  [DISK] Partition%d: %lld MB of the memory card %s\n", p, (long long)(was - keep) >> 20, ok ? "given back" : "NOT given back");
+            }
+            (void)sectors;
+        }
+#else
         else
             ok = ftruncate(fileno(f), (off_t)sectors[p] * 512) == 0;
+#endif
         if (fclose(f) != 0) ok = 0;
         fprintf(stderr, "  [DISK] Partition%d backing %s\n", p, ok ? "ready" : "FAILED");
     }

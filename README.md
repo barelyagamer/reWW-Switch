@@ -24,8 +24,7 @@ It is the second port in the series, after
 - Your own **Prince of Persia: Warrior Within** disc for the **original Xbox**, as a disc image (`.iso`). The supported
   version is **Prince of Persia - Warrior Within (USA, Europe) (En,Fr,De,Es,It)**. Both an XISO (about 2.8 GB) and a
   full redump image (about 7 GB) work.
-- About **8 GB free** on the SD card: about 2.7 GB for the game files, plus about 5 GB that the game uses
-  for its Xbox hard-disk images and saves.
+- About **3 GB free** on the SD card for the game files and saves.
 - About 6 GB free on your computer while you install (the zip, and the folder you unzip from it).
 
 ## Installing
@@ -125,10 +124,28 @@ Up/Down picks a row, A changes it, and B closes the menu. Settings are saved in
 Saves are kept in `SD:/switch/reWW/saves/`. Back up that folder before replacing the SD card or deleting
 the game.
 
+## Updating from version 1
+
+Replace `WarriorWithin.nro` in `SD:/switch/reWW/` with the one from the
+[latest release](https://github.com/barelyagamer/reWW-Switch/releases/latest). Saves, settings and an installed
+HOME-screen icon keep working. The first start after the update prepares the shaders once more.
+
+## What's new in version 2
+
+- The Dahaka chases are no longer almost black.
+- No more torn, flickering shapes when the camera is close to the Prince.
+- Fire and smoke move calmly: on the Xbox they were made for 30 pictures a second and shook at 60.
+- 60 FPS holds where version 1 dropped to about 50, such as the ship fight at the beginning.
+- The Prince has his real shadow, wrong or flickering light is repaired, and rooms have their echo.
+- The camera turns the way you push the stick, also in saves made on an Xbox, and *Pause > Options > Camera* works at
+  once. If you chose *Inverted* on purpose, choose it once more.
+- The eighth save of a profile loads (a mistake in the original game played the ending film instead).
+- About 5 GB less space on the SD card: the unused Xbox hard-disk images are cut down at the first start.
+
 ## Known issues
 
-- The game runs at 60 FPS most of the time at 720p, at the Switch's normal speeds. It can dip to the low
-  50s for a few seconds in heavy places, such as the big ship fight at the beginning.
+- The game holds 60 FPS nearly all the time at 720p, at the Switch's normal speeds. A short dip of a few frames is
+  still possible in the busiest moments.
 - Not every part of the game has been tested yet, especially the later levels. If something goes wrong,
   please open an issue and say where in the game it happened. The log in `SD:/switch/reWW/logs/` helps.
 - Docked mode has had little testing.

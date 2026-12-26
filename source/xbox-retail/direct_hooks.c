@@ -17,6 +17,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 #include "target.h"
 #if defined(_MSC_VER)
 #define RESOT_TLS __declspec(thread)
@@ -157,11 +160,28 @@ void sub_0049B0F0(void)
     from = GMEM32(dev + 0xBCC) + data;
     skip = GMEM32(dev + 0xBD0) + stride;
     GMEM32(dev + 0xBD4 + pairs * 8 - 4) = skip;
-    for (uint32_t v = 0; v < count; v++) {
-        for (uint32_t p = 0; p < pairs; p++) {
-            uint32_t words = GMEM32(dev + 0xBD4 + p * 8);
-            for (uint32_t w = 0; w < words; w++, from += 4) *to++ = GMEM32(from);
-            from += GMEM32(dev + 0xBD8 + p * 8);
+    {   /* reT2T: ~23000 words a frame, one by one until now. The pairs are read once (they cannot change under us), vertices that
+         * use every word of theirs go over in one piece, the others 16 bytes at a time. */
+        const uint8_t *src = (const uint8_t *)(uintptr_t)g_xbox_mem_offset + from;
+        uint32_t w0 = GMEM32(dev + 0xBD4), s0 = GMEM32(dev + 0xBD8);
+        if (pairs == 1 && !s0) memcpy(to, src, (size_t)count * w0 * 4);
+        else if (pairs <= 16) {
+            uint32_t pw[16], ps[16];
+            for (uint32_t p = 0; p < pairs; p++) { pw[p] = GMEM32(dev + 0xBD4 + p * 8); ps[p] = GMEM32(dev + 0xBD8 + p * 8); }
+            for (uint32_t v = 0; v < count; v++)
+                for (uint32_t p = 0; p < pairs; p++) {
+                    uint32_t n = pw[p], w = 0;
+                    for (; w + 4 <= n; w += 4) memcpy(to + w, src + w * 4, 16);
+                    for (; w < n; w++) memcpy(to + w, src + w * 4, 4);
+                    to += n; src += (int32_t)(n * 4 + ps[p]);
+                }
+        } else
+        for (uint32_t v = 0; v < count; v++) {
+            for (uint32_t p = 0; p < pairs; p++) {
+                uint32_t words = GMEM32(dev + 0xBD4 + p * 8);
+                for (uint32_t w = 0; w < words; w++, from += 4) *to++ = GMEM32(from);
+                from += GMEM32(dev + 0xBD8 + p * 8);
+            }
         }
     }
     GMEM32(dev + 8) |= 0x800u;
@@ -514,9 +534,16 @@ static uint32_t ring_room(uint32_t dev, uint32_t ret)
     }
     return put;
 }
+/* reT2T: the vertices between Begin and End, collected here and sent as one slot (list_send) */
+extern int resot_is_title_thread(void);
+#define LIST_WORDS 160
+static struct { uint32_t open, first, prim, n, words[LIST_WORDS]; } s_list;
+static void list_send(uint32_t dev, uint32_t ret, uint32_t last);
 static void direct_token(uint32_t dev, uint32_t ret, uint32_t method, uint32_t param)
 {
-    uint32_t put = ring_room(dev, ret);
+    uint32_t put;
+    if (__builtin_expect(s_list.open, 0)) list_send(dev, ret, 0); /* anything else between Begin and End keeps its place */
+    put = ring_room(dev, ret);
     GMEM32(put) = 0x00040000u | method;
     GMEM32(put + 4) = param;
     GMEM32(dev) = put + 8;
@@ -1229,9 +1256,36 @@ void sub_0049AB90(void)
     direct_token(dev, 0x0049AC71u, NV097_RESOT_DIRECT_COMBINER, token);
     g_esp += 8;                          /* ret 4 */
 }
+/* reT2T: the game draws its 2D pictures and every letter with Begin, 9 to 28 SetVertexData calls and End, ~150 times a
+ * frame in play and ~400 in the menu; each call was a slot and a token of its own on both threads. */
+static void list_send(uint32_t dev, uint32_t ret, uint32_t last)
+{
+    uint32_t token, *to, n = s_list.n;
+    s_list.open = 0;
+    to = direct_slot(n + 1, &token);
+    to[0] = (s_list.prim & 0xFFu) | s_list.first << 8 | last << 9;
+    memcpy(to + 1, s_list.words, n * 4);
+    direct_token(dev, ret, NV097_RESOT_DIRECT_LIST, token);
+    s_list.first = 0; s_list.n = 0; s_list.open = !last;
+}
+static int list_allowed(void)            /* RESOT_VERTEX_LIST=0: a token per call, as before */
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_VERTEX_LIST"); on = !(e && *e == '0'); }
+    return on && resot_is_title_thread();
+}
 static void immediate(uint32_t dev, uint32_t ret, uint32_t method, const uint32_t *v, uint32_t n)
 {
-    uint32_t token, *to = direct_slot(n + 1, &token);
+    uint32_t token, *to;
+    if (s_list.open) {
+        uint32_t at = s_list.n;
+        if (at + 1 + n > LIST_WORDS) { list_send(dev, ret, 0); at = 0; }
+        s_list.words[at] = method | n << 16;
+        for (uint32_t i = 0; i < n; i++) s_list.words[at + 1 + i] = v[i];
+        s_list.n = at + 1 + n;
+        return;
+    }
+    to = direct_slot(n + 1, &token);
     to[0] = method;
     for (uint32_t i = 0; i < n; i++) to[1 + i] = v[i];
     direct_token(dev, ret, NV097_RESOT_DIRECT_IMMEDIATE, token);
@@ -1270,7 +1324,8 @@ void sub_0049B790(void)                  /* Begin(prim), ret 4 */
     if (DIRECT_OFF(dev)) { sub_0049B790_gen(); return; }
     g_esp -= 4; GMEM32(g_esp) = 0x0049B79Cu;
     sub_0049A7A0();
-    direct_token(dev, 0x0049B7A8u, NV097_RESOT_DIRECT_BEGIN, GMEM32(g_esp + 4));
+    if (list_allowed()) { s_list.first = 1; s_list.prim = GMEM32(g_esp + 4); s_list.n = 0; s_list.open = 1; }
+    else direct_token(dev, 0x0049B7A8u, NV097_RESOT_DIRECT_BEGIN, GMEM32(g_esp + 4));
     GMEM32(dev + 8) |= 0x800u;
     g_esp += 8;
 }
@@ -1737,7 +1792,7 @@ extern void sub_0049E010_gen(void);
  * (the token, as above), eax. Its stack temporaries are below esp when it returns.
  * A hit writes the same token at the ring's put, after the same room check as the
  * other tokens. RESOT_COMBINER_MEMO=0: always compiled. */
-#define CMB_MEMO 64
+#define CMB_MEMO 256                     /* reT2T: was 64: 17 % of the calls found their place taken by another */
 #define CMB_KEY 41
 typedef struct { uint32_t key[CMB_KEY], used, dev8, f68, result, words[33]; } CmbMemo;
 static CmbMemo s_cmb_memo[CMB_MEMO];
@@ -1759,6 +1814,14 @@ static uint32_t cmb_key(uint32_t dev, uint32_t flags, uint32_t *k)
     for (uint32_t i = 0; i < 4; i++) k[n++] = GMEM32(0x004A1EE8u + i * 4);
     for (uint32_t st = 0; st < 4; st++)
         for (uint32_t o = 0x30; o < 0x50; o += 4) k[n++] = GMEM32(0x004A0AC0u + st * 0x80 + o);
+#if defined(__ARM_FEATURE_CRC32)
+    {   /* reT2T: was a multiply a word, one after the other */
+        uint32_t a = 0x9E3779B9u, b = 0x85EBCA6Bu;
+        uint64_t x, y;
+        for (uint32_t i = 0; i + 4 <= CMB_KEY; i += 4) { memcpy(&x, k + i, 8); memcpy(&y, k + i + 2, 8); a = __crc32cd(a, x); b = __crc32cd(b, y); }
+        return __crc32cw(a, k[CMB_KEY - 1]) ^ b * 0x9E3779B1u;
+    }
+#endif
     for (uint32_t i = 0; i < CMB_KEY; i++) h = (h ^ k[i]) * 16777619u;
     return h ^ (h >> 15);
 }
@@ -1929,7 +1992,8 @@ void sub_0049B7D0(void)
     uint32_t dev = D3D_DEV, flags;
 
     if (DIRECT_OFF(dev)) { sub_0049B7D0_gen(); return; }
-    direct_token(dev, 0x0049B7E3u, NV097_RESOT_DIRECT_END, 0);
+    if (s_list.open) list_send(dev, 0x0049B7E3u, 1);
+    else direct_token(dev, 0x0049B7E3u, NV097_RESOT_DIRECT_END, 0);
     flags = GMEM32(dev + 8);
     GMEM32(dev + 8) = flags & 0xFFFFE7FFu;
     if (flags & 0x1000u) {

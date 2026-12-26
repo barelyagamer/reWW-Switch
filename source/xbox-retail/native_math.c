@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #define RESOT_TLS __thread
 #ifndef RESOT_REGS_PINNED
@@ -43,7 +44,7 @@ extern void sub_000DE040_gen(void);
 extern void sub_000585F0_gen(void);
 
 /* The list look-ahead's place in each list (prefetch_rules.txt, localize_regs.py: resot_walk_*). */
-struct { uint32_t node, k, item[16]; } g_resot_walk[2];
+struct { uint32_t node, k, item[16]; } g_resot_walk[4];
 
 volatile int g_resot_native_math = -1;      /* RESOT_SPEED_AB switches it while playing */
 static __attribute__((noinline, cold)) int native_math_init(void)
@@ -131,6 +132,7 @@ void sub_000DE040(void)
     a = G32(esp + 4u);
     b = G32(esp + 8u);
     G32(out + 0x40u) = 0;                       /* first: out may be a or b */
+    __builtin_prefetch(GP(out + 0x100u), 1);    /* the next ones are often stored right behind */
     fl = (uint32_t)G8(a + 0x40u) | G8(b + 0x40u);
     if (__builtin_expect(fl & 8u, 0)) { sub_000DE040_gen(); return; }
     one = G32(0x5865C4u);
@@ -244,6 +246,84 @@ void sub_000585F0(void)
     g_esp = esp + 4u;
 }
 
+/* The same at more than 24 bits (control word & 0x300): what T2T runs at. The lifted stack is a plain double
+ * there and a store rounds it to float, so these are its very operations (devdata/tools/ret2t/nmath/x87d.py
+ * wrote them), infinities and tiny numbers included: nothing to test but 1 / det (0x00480F95, _finite). */
+static void inverse_wide(uint32_t esp)
+{
+    uint32_t out = G32(esp + 4u), det = G32(esp + 8u), in = G32(esp + 12u);
+    float o[16], m[16];
+    memcpy(m, GP(in), 64);
+    {
+    const double d0 = m[0], d1 = m[1], d2 = m[2], d3 = m[3], d4 = m[4], d5 = m[5], d6 = m[6], d7 = m[7],
+                 d8 = m[8], d9 = m[9], d10 = m[10], d11 = m[11], d12 = m[12], d13 = m[13], d14 = m[14], d15 = m[15];
+    double t1 = d5 * d0; double t2 = d4 * d1; double t3 = t1 - t2; float f4 = (float)t3; double t5 = d9 * d0;
+    double t6 = d8 * d1; double t7 = t5 - t6; float f8 = (float)t7; double t9 = d13 * d0; double t10 = d12 * d1;
+    double t11 = t9 - t10; float f12 = (float)t11; double t13 = d9 * d4; double t14 = d8 * d5;
+    double t15 = t13 - t14; float f16 = (float)t15; double t17 = d13 * d4; double t18 = d12 * d5;
+    double t19 = t17 - t18; float f20 = (float)t19; double t21 = d13 * d8; double t22 = d12 * d9;
+    double t23 = t21 - t22; float f24 = (float)t23; double t25 = d2 * (double)f16; double t26 = d6 * (double)f8;
+    double t27 = t25 - t26; double t28 = d10 * (double)f4; double t29 = t27 + t28; float f30 = (float)t29;
+    double t31 = d6 * (double)f12; double t32 = d14 * (double)f4; double t33 = t31 - t32;
+    double t34 = d2 * (double)f20; double t35 = t33 - t34; float f36 = (float)t35; double t37 = d2 * (double)f24;
+    double t38 = d10 * (double)f12; double t39 = t37 - t38; double t40 = d14 * (double)f8; double t41 = t39 + t40;
+    float f42 = (float)t41; double t43 = d10 * (double)f20; double t44 = d14 * (double)f16; double t45 = t43 - t44;
+    double t46 = d6 * (double)f24; double t47 = t45 - t46; float f48 = (float)t47; double t49 = (double)f8 * d7;
+    double t50 = (double)f4 * d11; double t51 = t49 - t50; double t52 = (double)f16 * d3; double t53 = t51 - t52;
+    float f54 = (float)t53; double t55 = (double)f20 * d3; double t56 = (double)f12 * d7; double t57 = t55 - t56;
+    double t58 = (double)f4 * d15; double t59 = t57 + t58; float f60 = (float)t59; double t61 = (double)f12 * d11;
+    double t62 = (double)f8 * d15; double t63 = t61 - t62; double t64 = (double)f24 * d3; double t65 = t63 - t64;
+    float f66 = (float)t65; double t67 = (double)f24 * d7; double t68 = (double)f20 * d11; double t69 = t67 - t68;
+    double t70 = (double)f16 * d15; double t71 = t69 + t70; float f72 = (float)t71; double t73 = d2 * d7;
+    double t74 = d6 * d3; double t75 = t73 - t74; float f76 = (float)t75; double t77 = d2 * d11;
+    double t78 = d10 * d3; double t79 = t77 - t78; float f80 = (float)t79; double t81 = d2 * d15;
+    double t82 = d14 * d3; double t83 = t81 - t82; double t84 = d6 * d11; double t85 = d10 * d7;
+    double t86 = t84 - t85; double t87 = d6 * d15; double t88 = d14 * d7; double t89 = t87 - t88;
+    double t90 = d10 * d15; double t91 = d14 * d11; double t92 = t90 - t91; double t93 = (double)f80 * d5;
+    double t94 = (double)f76 * d9; double t95 = t93 - t94; double t96 = t86 * d1; double t97 = t95 - t96;
+    float f98 = (float)t97; double t99 = t89 * d1; double t100 = t83 * d5; double t101 = t99 - t100;
+    double t102 = (double)f76 * d13; double t103 = t101 + t102; float f104 = (float)t103; double t105 = t83 * d9;
+    double t106 = (double)f80 * d13; double t107 = t105 - t106; double t108 = t92 * d1; double t109 = t107 - t108;
+    float f110 = (float)t109; double t111 = t92 * d5; double t112 = t89 * d9; double t113 = t111 - t112;
+    double t114 = t86 * d13; double t115 = t113 + t114; float f116 = (float)t115; double t117 = t86 * d0;
+    double t118 = (double)f80 * d4; double t119 = t117 - t118; double t120 = (double)f76 * d8;
+    double t121 = t119 + t120; float f122 = (float)t121; double t123 = t83 * d4; double t124 = (double)f76 * d12;
+    double t125 = t123 - t124; double t126 = t89 * d0; double t127 = t125 - t126; float f128 = (float)t127;
+    double t129 = d0 * t92; double t130 = t83 * d8; double t131 = t129 - t130; double t132 = (double)f80 * d12;
+    double t133 = t131 + t132; float f134 = (float)t133; double t135 = t89 * d8; double t136 = t86 * d12;
+    double t137 = t135 - t136; double t138 = t92 * d4; double t139 = t137 - t138; float f140 = (float)t139;
+    double t141 = (double)f98 * d12; double t142 = (double)f104 * d8; double t143 = t141 + t142;
+    double t144 = (double)f110 * d4; double t145 = t143 + t144; double t146 = (double)f116 * d0;
+    double t147 = t145 + t146; float f148 = (float)t147; double t149 = 1.0 / t147; float f150 = (float)t149;
+    double t151 = (double)f116 * (double)f150; float f152 = (float)t151; double t153 = (double)f110 * (double)f150;
+    float f154 = (float)t153; double t155 = (double)f104 * (double)f150; float f156 = (float)t155;
+    double t157 = (double)f98 * (double)f150; float f158 = (float)t157; double t159 = (double)f140 * (double)f150;
+    float f160 = (float)t159; double t161 = (double)f134 * (double)f150; float f162 = (float)t161;
+    double t163 = (double)f128 * (double)f150; float f164 = (float)t163; double t165 = (double)f122 * (double)f150;
+    float f166 = (float)t165; double t167 = (double)f72 * (double)f150; float f168 = (float)t167;
+    double t169 = (double)f66 * (double)f150; float f170 = (float)t169; double t171 = (double)f60 * (double)f150;
+    float f172 = (float)t171; double t173 = (double)f54 * (double)f150; float f174 = (float)t173;
+    double t175 = (double)f48 * (double)f150; float f176 = (float)t175; double t177 = (double)f42 * (double)f150;
+    float f178 = (float)t177; double t179 = (double)f36 * (double)f150; float f180 = (float)t179;
+    double t181 = (double)f30 * (double)f150; float f182 = (float)t181;
+    o[0] = f152; o[1] = f154; o[2] = f156; o[3] = f158; o[4] = f160; o[5] = f162; o[6] = f164; o[7] = f166;
+    o[8] = f168; o[9] = f170; o[10] = f172; o[11] = f174; o[12] = f176; o[13] = f178; o[14] = f180; o[15] = f182;
+    if (det) memcpy(GP(det), &f148, 4);
+    {
+        double d = f150;                        /* 0x00480F95 got it as a double: its high word stays in ecx */
+        uint64_t bits;
+        uint32_t inv;
+        memcpy(&bits, &d, 8);
+        memcpy(&inv, &f150, 4);
+        g_ecx = (uint32_t)(bits >> 32);
+        g_esp = esp + 16u;
+        if ((inv & 0x7F800000u) == 0x7F800000u) { g_eax = 0; return; }      /* no inverse: out stays as it was */
+    }
+    memcpy(GP(out), o, 64);
+    g_eax = out;
+    }
+}
+
 /* D3DXMatrixInverse(out, det or 0, in), ret 12. The lifted body is 370 x87 instructions; at the
  * Xbox's 24-bit precision each one is the float operation below (devdata/tools/nmath/x87ssa.py
  * wrote them from the lifted code). x87 keeps a wider exponent than float: when any result
@@ -254,7 +334,8 @@ void sub_00489527(void)
     uint32_t esp = g_esp, out, det;
     float m[16], o[16];
     uint64_t fpsr;
-    if (!native_math() || (g_fp_control_word & 0x300u)) { sub_00489527_gen(); return; }
+    if (!native_math()) { sub_00489527_gen(); return; }
+    if (g_fp_control_word & 0x300u) { inverse_wide(esp); return; }
     out = G32(esp + 4u);
     det = G32(esp + 8u);
     memcpy(m, GP(G32(esp + 12u)), 64);
@@ -520,13 +601,23 @@ static inline __attribute__((always_inline)) int norm_unit(float len2)
     return gf(0x586A78u) <= d && d <= gf(0x586730u);
 }
 
+/* At more than 24 bits (T2T): 1 / length stays a double on the lifted stack. The quaternion uses it so for all
+ * four parts; the vector rounds it to float for x and y (0x00489140: fst, then loads it back) and not for z. */
+static inline __attribute__((always_inline)) float32x4_t norm_scale_wide(float32x4_t v, float len2, int quat)
+{
+    double k = 1.0 / (double)__builtin_sqrtf(len2);
+    if (quat) return vcvt_high_f32_f64(vcvt_f32_f64(vmulq_n_f64(vcvt_f64_f32(vget_low_f32(v)), k)), vmulq_n_f64(vcvt_high_f64_f32(v), k));
+    return vsetq_lane_f32((float)(k * (double)vgetq_lane_f32(v, 2)), vmulq_n_f32(v, (float)k), 2);
+}
+
 /* D3DXQuaternionNormalize(out, in), ret 8 */
 void sub_00489A33(void)
 {
     uint32_t esp = g_esp, out = G32(esp + 4u), in = G32(esp + 8u);
     float32x4_t v = ld4(in), p, r;
     float len2;
-    if (!native_math() || (g_fp_control_word & 0x300u)) { sub_00489A33_gen(); return; }
+    uint32_t wide = g_fp_control_word & 0x300u;
+    if (!native_math()) { sub_00489A33_gen(); return; }
     p = vmulq_f32(v, v);
     len2 = vgetq_lane_f32(p, 0) + vgetq_lane_f32(p, 3);
     len2 = len2 + vgetq_lane_f32(p, 2);
@@ -538,7 +629,8 @@ void sub_00489A33(void)
             G32(out) = w0; w1 = G32(in + 4u); G32(out + 4u) = w1; w2 = G32(in + 8u); G32(out + 8u) = w2; w3 = G32(in + 12u); G32(out + 12u) = w3;
         }
     } else if (len2 > gf(0x57D2C8u) && len2 < 1e30f) {
-        if (!norm_scale(v, len2, &r)) { sub_00489A33_gen(); return; }
+        if (wide) r = norm_scale_wide(v, len2, 1);
+        else if (!norm_scale(v, len2, &r)) { sub_00489A33_gen(); return; }
         st4(out, r);
         g_ecx = in;
     } else { sub_00489A33_gen(); return; }
@@ -553,7 +645,8 @@ void sub_0048929F(void)
     uint32_t esp = g_esp, out = G32(esp + 4u), in = G32(esp + 8u);
     float x, y, z, len2;
     float32x4_t v, r;
-    if (!native_math() || (g_fp_control_word & 0x300u)) { sub_0048929F_gen(); return; }
+    uint32_t wide = g_fp_control_word & 0x300u;
+    if (!native_math()) { sub_0048929F_gen(); return; }
     x = gf(in); y = gf(in + 4u); z = gf(in + 8u);
     len2 = x * x + y * y;
     len2 = len2 + z * z;
@@ -565,10 +658,13 @@ void sub_0048929F(void)
         }
     } else if (len2 > gf(0x57D2C8u) && len2 < 1e30f) {
         v = vcombine_f32(vld1_f32((const float *)GP(in)), vset_lane_f32(z, vdup_n_f32(0.0f), 0));
-        if (!norm_scale(v, len2, &r)) { sub_0048929F_gen(); return; }
+        if (wide) r = norm_scale_wide(v, len2, 0);
+        else if (!norm_scale(v, len2, &r)) { sub_0048929F_gen(); return; }
         vst1_u8(GP(out), vreinterpret_u8_f32(vget_low_f32(r)));
         G32(out + 8u) = vgetq_lane_u32(vreinterpretq_u32_f32(r), 2);
         g_ecx = in;
+    } else if (!(len2 > gf(0x57D2C8u))) {       /* no length (or not a number): 0 0 0, ~600 times a frame */
+        G32(out) = 0; G32(out + 4u) = 0; G32(out + 8u) = 0;
     } else { sub_0048929F_gen(); return; }
     g_eax = out;
     g_edx = in;
@@ -984,4 +1080,222 @@ void sub_000DE7F0(void)
     } else
         G32(to + 0x3Cu) = one;
     g_esp += 4u;
+}
+
+/* ── Helpers for prefetch_rules.txt (the rule jumps over the lifted loop) ── */
+
+/* ── Float to integer (_ftol2) and a sprite's fade ──
+ * T2T calls them about 920 and 470 times a frame; lifted they took 100 and 290 instructions. Not the common case (a control
+ * word that rounds otherwise or to 24 bits, no number, the frame clock's hook at 0x000DA6A7): lifted. */
+extern RESOT_TLS double g_fp_stack[8];
+extern RESOT_TLS int g_fp_top;
+extern void sub_0047F548_gen(void);
+extern void sub_0045B770_gen(void);
+#define FP_COMMON() (((uint32_t)g_fp_control_word & 0xF00u) - 0x100u < 0x300u)
+
+/* st(0) towards zero in edx:eax, popped. ecx as the library leaves it: the rest's float bits + 0x7FFFFFFF, untouched at 0. */
+void sub_0047F548(void)
+{
+    uint32_t esp = g_esp, top = (uint32_t)g_fp_top & 7u;
+    double x = g_fp_stack[top];
+    int64_t near_, cut;
+    if (__builtin_expect(!native_math() || !FP_COMMON() || G32(esp) == 0x000DA6ACu || !(__builtin_fabs(x) < 0x1p63), 0)) { sub_0047F548_gen(); return; }
+    near_ = vcvtnd_s64_f64(x);
+    cut = vcvtd_s64_f64(x);
+    if (near_) g_ecx = (fbits((float)(x - (double)near_)) ^ (x < 0 ? 0x80000000u : 0u)) + 0x7FFFFFFFu;
+    g_eax = (uint32_t)cut;
+    g_edx = (uint32_t)((uint64_t)cut >> 32);
+    g_fp_top = (int)((top + 1u) & 7u);
+    g_esp = esp + 4u;
+}
+
+/* eax = colour (third argument) with its alpha times 2K - |y - 1/2| - |x - 1/2|, held to 0..1; the full alpha while the
+ * list at 0x5B35F4 is empty. ecx = the alpha as a float, edx = the conversion's high word; the third argument's slot is
+ * the routine's scratch place. */
+void sub_0045B770(void)
+{
+    uint32_t esp = g_esp, col = G32(esp + 12u), scratch = col >> 24;
+    float a = (float)scratch;
+    double t;
+    int64_t cut;
+    if (__builtin_expect(!native_math() || !FP_COMMON(), 0)) { sub_0045B770_gen(); return; }
+    t = gf(0x5865C4u);
+    if ((int32_t)G32(G32(0x5B35F4u) + 0x20u) > 0) {     /* 0x000179C0; The Two Thrones counts another list here */
+        double k = gf(0x5B3318u), half = gf(0x586658u), y = __builtin_fabs(gf(esp + 8u) - half), x = __builtin_fabs(gf(esp + 4u) - half), f = (k + k) - (y + x), zero = gf(0x586638u);
+        scratch = fbits((float)x);
+        t = f > t ? t : f < zero ? zero : f;
+    }
+    G32(esp + 12u) = scratch;
+    t *= (double)a;
+    cut = __builtin_fabs(t) < 0x1p63 ? vcvtd_s64_f64(t) : INT64_MIN;
+    g_eax = (uint32_t)cut << 24 | (col & 0xFFFFFFu);
+    g_ecx = fbits(a);
+    g_edx = (uint32_t)((uint64_t)cut >> 32);
+    g_esp = esp + 4u;
+}
+
+/* 0x000C3A70, triangles (loc_000C4247, loc_000C4470): a vertex buffer of 36-byte vertices from the arrays of a mesh the
+ * game deforms itself. ~2900 triangles a frame in a fight, 54 lifted instructions per corner. frame: its esp; tri: 16-byte
+ * triangles (three corner numbers, three texture corner numbers) up to [frame + 0x1C]; uvoff 0: the corner numbers pick
+ * the texture corners too, 6: their own do. def: the colour when the mesh has none. Returns the number of triangles. */
+uint32_t resot_mesh_tris(uint32_t frame, uint32_t out, uint32_t nrm, uint32_t tri, uint32_t def, uint32_t uvoff)
+{
+    const uint8_t *pos = GP(G32(frame + 0x3Cu)), *uv = GP(G32(frame + 0x40u)), *t = GP(tri);
+    uint32_t cols = G32(frame + 0x14u), last = def, n = (G32(frame + 0x1Cu) - tri + 15u) >> 4, i;
+    const uint8_t *nr = GP(nrm), *cl = GP(cols);
+    const uint32_t set = G32(0x5AAB54u), flip = G32(frame + 0x18u);
+    uint8_t *o = GP(out);
+#define CORNER(k, HAS_N, HAS_C) do { \
+        uint32_t v = *(const u16a *)(t + 2u * (k)), w = *(const u16a *)(t + 2u * (k) + uvoff), c = def; \
+        size_t at = (size_t)v * 12u; \
+        uint8x16_t p = vld1q_u8(pos + at); \
+        if (HAS_N) { uint8x16_t q = vld1q_u8(nr + at); vst1q_u8(o, p); vst1q_u8(o + 12, q); } \
+        else { vst1_u8(o, vget_low_u8(p)); *(u32a *)(o + 8) = vgetq_lane_u32(vreinterpretq_u32_u8(p), 2); } \
+        if (HAS_C) { last = (*(const u32a *)(cl + (size_t)v * 4u) | set) ^ flip; c = __builtin_bswap32(last); c = c >> 8 | c << 24; } \
+        *(u32a *)(o + 24) = c; \
+        vst1_u8(o + 28, vld1_u8(uv + (size_t)w * 8u)); \
+        o += 36; } while (0)
+    /* The last corner is as a rule the newest one: its lines are asked for six triangles ahead. */
+#define TRIS(HAS_N, HAS_C) for (i = 0; i < n; i++, t += 16) { \
+        const size_t f = *(const u16a *)(t + 100), g = *(const u16a *)(t + 100 + uvoff); \
+        __builtin_prefetch(t + 192); __builtin_prefetch(pos + f * 12u); __builtin_prefetch(uv + g * 8u); if (HAS_N) __builtin_prefetch(nr + f * 12u); \
+        CORNER(0, HAS_N, HAS_C); CORNER(1, HAS_N, HAS_C); CORNER(2, HAS_N, HAS_C); }
+    if (nrm) { if (cols) { TRIS(1, 1) } else { TRIS(1, 0) } }
+    else { if (cols) { TRIS(0, 1) } else { TRIS(0, 0) } }
+#undef TRIS
+#undef CORNER
+    if (cols) G32(frame + 0x10u) = last;
+    return n;
+}
+
+/* 0x000A6400 from loc_000A6447 with 0x000A5630: is the object's box (its corners + the object's place) outside one of the
+ * five planes of the view? 430 lifted instructions an object. On the way it notes in the object's state whether the box
+ * crosses the first plane (bit 0) or another (bit 1). 1: outside. (reT2T's, without its second way for the first plane:
+ * here the corner is picked by the sign of the plane's own numbers, and all five add up in the order x, z, y.) */
+uint32_t resot_box_outside(uint32_t obj, uint32_t box)
+{
+    static const uint32_t nrm[5] = { 0x5E1A98u, 0x5E1ABCu, 0x5E1AB0u, 0x5E1AD4u, 0x5E1AC8u };
+    float32x4_t place = ld4(G32(obj + 0xCu) + 0x30u), from = ld4(0x5E1AA4u), h, l;
+    uint32_t flags = G32(obj), st = 0, holder, i, bits = 0;
+    const float limit = gf(0x5E1A94u);
+    if (flags & 0x4002u) {
+        holder = G32(obj + 0x14u);
+        if (holder && G32(holder)) st = G32(holder) + ((flags & 2u) ? 0x44u : 0x11u);
+        if (st) G8(st) = 0;
+    }
+    h = vsubq_f32(vaddq_f32(ld4(box + 0xCu), place), from);
+    l = vsubq_f32(vaddq_f32(ld4(box), place), from);
+#define SUM(v) (vget_lane_f32(vadd_f32(vget_low_f32(v), vget_high_f32(v)), 0) + vgetq_lane_f32(v, 1))
+    for (i = 0; i < 5; i++) {
+        float32x4_t n = ld4(nrm[i]), a;
+        uint32x4_t m = vcgtzq_f32(n);
+        a = vmulq_f32(n, vbslq_f32(m, h, l));
+        if (limit > SUM(a)) return 1;
+        if (st && !(i && (bits & 2u))) {
+            a = vmulq_f32(n, vbslq_f32(m, l, h));
+            if (limit > SUM(a)) { bits |= i ? 2u : 1u; G8(st) = (uint8_t)bits; }
+        }
+    }
+    return 0;
+#undef SUM
+}
+
+/* ── Fire that shakes at 60 pictures a second ── (2026-12-26, seen on the ship's deck)
+ * The particle routine (0x0039F5F0) was made for the Xbox's steady 30 pictures a second. Two of its counts round down and
+ * so depend on how the time is cut into pictures:
+ * 1. The picture book. Fire is a sheet of small pictures shown one after the other. A byte in each particle counts 1/120
+ *    seconds, whole ones a picture (0x0039FBAF); when it has reached the emitter's limit (+0x12E) the next picture of the
+ *    game shows the next small one and nothing is counted (0x0039FABB). On the Xbox a picture is 33,333 us = 3.99996 of
+ *    these: 3 are counted, and a small picture stays for limit / 3 (rounded up) + 1 pictures of 1/30 s. At a locked 60 a
+ *    picture is 1.99 to 2.01: now 1, now 2, and only one uncounted: up to twice as fast, and uneven.
+ *    Here the byte counts finer parts of the game's own clock, and a small picture stays as long as on the Xbox.
+ * 2. The steps. Particles move in steps of 1/60 s (0x0039FA31) and the rest is kept. An emitter starts with a rest of 0, so
+ *    at 60 a second the smallest unevenness of the clock makes it 0 steps in one picture and 2 in the next: they stand,
+ *    then jump. Here a picture of about n/60 s makes n steps as long as the rest stays within half a step below 0 and
+ *    half a step above 1; no time is lost.
+ * RESOT_FIRE_CLASSIC=1: the game's own counts. RESOT_FIRE_TRACE=1: what is found, once per kind. */
+static int s_fire_mode = -1;    /* bit 0: as described, bit 1: trace */
+static __attribute__((noinline, cold)) int fire_init(void)
+{
+    const char *c = getenv("RESOT_FIRE_CLASSIC"), *t = getenv("RESOT_FIRE_TRACE");
+    return s_fire_mode = (c && *c == '1' ? 0 : 1) | (t && *t == '1' ? 2 : 0);
+}
+static inline int fire_mode(void) { return __builtin_expect(s_fire_mode < 0, 0) ? fire_init() : s_fire_mode; }
+/* The trace: each kind of picture book once; every ten seconds of game time how many steps the pictures made and how long
+ * the small pictures stayed, in 1/60 s of game time. */
+static uint32_t s_fire_steps[5], s_fire_stay[24], s_fire_told;
+static __attribute__((noinline, cold)) void fire_trace(uint32_t part, uint32_t emit)
+{
+    static struct { uint32_t part, image; double since; } last[4096];
+    static uint32_t seen[64], n;
+    const uint32_t key = G32(emit + 0x12Cu) & 0xFFFFFFu, h = (part >> 4) * 2654435761u >> 20, image = G8(part + 1u) & 0x7Fu;
+    const double now = (double)*(const int64_t __attribute__((may_alias)) *)GP(0x952CF0u) * 60e-6;
+    uint32_t i;
+    for (i = 0; i < n; i++) if (seen[i] == key) break;
+    if (i == n && n < 64) { seen[n++] = key; fprintf(stderr, "[FIRE] picture book %u x %u, limit %u of 1/120 s, flags %08X %08X\n", key & 255u, key >> 8 & 255u, key >> 16, G32(emit + 0x14u), G32(emit + 0x18u)); }
+    if (last[h].part != part) { last[h].part = part; last[h].image = image; last[h].since = -1.0; }
+    else if (last[h].image != image) {
+        const uint32_t d = (uint32_t)(now - last[h].since + 0.5);
+        if (last[h].since > 0) s_fire_stay[d < 23u ? d : 23u]++;
+        last[h].image = image; last[h].since = now;
+    }
+    if ((uint32_t)(now / 600.0) != s_fire_told) {
+        s_fire_told = (uint32_t)(now / 600.0);
+        fprintf(stderr, "[FIRE] steps 0: %u, 1: %u, 2: %u, 3: %u, more: %u; stays (1/60 s)", s_fire_steps[0], s_fire_steps[1], s_fire_steps[2], s_fire_steps[3], s_fire_steps[4]);
+        for (i = 0; i < 24u; i++) if (s_fire_stay[i]) fprintf(stderr, " %u: %u", i, s_fire_stay[i]);
+        fprintf(stderr, "\n");
+        memset(s_fire_steps, 0, sizeof s_fire_steps); memset(s_fire_stay, 0, sizeof s_fire_stay);
+    }
+}
+/* part: the particle, emit: its emitter's description, obj: the object it hangs on.
+ * 0: the game's own count, 1: the next small picture now (goto 0x0039FABB), 2: not yet (goto 0x0039FC09). */
+uint32_t resot_fire_book(uint32_t part, uint32_t emit, uint32_t obj)
+{
+    uint32_t limit, stay, unit, count, add, clock, rate = 0;
+    double now, dt, per;
+    const int mode = fire_mode();
+    if (__builtin_expect(mode & 2, 0)) fire_trace(part, emit);
+    if (!(mode & 1)) return 0;
+    clock = G32(0x91EE0Cu);
+    if (!obj || !G32(0x91ED5Cu) || (clock && G32(clock + 0x50u) - 3u < 3u)) return 0;     /* no clock; time runs back (0x0006C7D6) */
+    if (G32(obj) & 0x400000u) {                     /* 0x0006C760: whose clock the object follows, and how fast it goes */
+        uint32_t p = G32(obj + 0x14u);
+        if (p) p = G32(p + 8u);
+        if (p) p = G32(p + 4u);
+        if (p) rate = G32(p + 0x18u);
+    }
+    if (!rate) rate = G32(obj + 0x18u);
+    limit = G8(emit + 0x12Eu);
+    stay = (limit + 2u) / 3u + 1u;                  /* pictures of the Xbox */
+    unit = 240u / stay; if (unit > 16u) unit = 16u; /* parts of 1/30 s the byte counts */
+    now = (double)*(const int64_t __attribute__((may_alias)) *)GP(0x952CF0u);       /* the game's time so far and this picture's share, us */
+    dt = (double)gf(0x84266Cu) * 1e6;
+    if (!(dt >= 0.0 && dt < 1e6) || now < dt) return 0;
+    per = (double)unit * 30e-6 * (rate ? __builtin_fabs((double)gf(rate + 0x3Cu)) : 1.0);
+    if (!(per * dt < 240.0)) return 0;
+    add = (uint32_t)((int64_t)(now * per) - (int64_t)((now - dt) * per));
+    count = G8(part + 2u) + add;
+    if (count + (add >> 1) >= stay * unit) return 1;    /* the picture nearest to the right moment */
+    G8(part + 2u) = (uint8_t)count;
+    return 2;
+}
+/* rest: where the emitter keeps its rest, time: the picture's time, in; both and the steps' time out. The number of steps. */
+uint32_t resot_fire_steps(uint32_t rest, uint32_t time, uint32_t out)
+{
+    const float step = gf(0x587088u), dt = gf(time), all = gf(rest) + dt;
+    float x, t;
+    int32_t n, near_;
+    const int mode = fire_mode();
+    near_ = (mode & 1) && dt >= 0.0f && dt < 1.0f ? (int32_t)(dt * 60.0f + 0.5f) : -1;
+    x = all * gf(0x586650u);
+    n = (int32_t)x;
+    if (near_ >= 0) {
+        if (x >= (float)near_ - 0.5f && x < (float)near_ + 1.5f) n = near_;
+        else if (n < 0) n = 0;
+    }
+    if (__builtin_expect(mode & 2, 0) && n >= 0) s_fire_steps[n < 4 ? n : 4]++;
+    t = (float)n * step;
+    G32(rest) = fbits(all - t);
+    G32(time) = G32(out) = fbits(t);
+    return (uint32_t)n;
 }

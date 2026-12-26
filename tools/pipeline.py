@@ -64,7 +64,10 @@ def main():
             print('Reusing unchanged function-folder map', flush=True)
         else:
             run(*sort_args)
-        manual = SRC/'target_hooks.c' if (SRC/'target_hooks.c').exists() else ROOT/'port/game/recomp_manual.c'
+        # Every hook file the game has, in one: the lifter reads a single manual file.
+        hooks = [SRC/f for f in ('target_hooks.c', 'direct_hooks.c', 'native_math.c') if (SRC/f).exists()]
+        manual = OUT/'hooks_all.c'
+        manual.write_text('\n'.join(f.read_text(encoding='utf-8') for f in hooks), encoding='utf-8')
         tracing = ['--trace-functions', a.trace_functions.resolve()] if a.trace_functions else []
         tool('recomp', XBE, '--game-name', 'PoP Warrior Within Xbox retail', '--all', '--split', a.split,
              '--gen-dir', SRC/'gen', '--folders', OUT/'folders.json', '--disasm-dir', OUT/'disasm',

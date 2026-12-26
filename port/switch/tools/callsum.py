@@ -24,6 +24,28 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import localize_regs as lr  # noqa: E402
 
+
+def open_if_changed(path):
+    """Like open(path, "w"), but the file keeps its time when its contents stay the same: the build then skips what depends on it."""
+    import io
+    class F(io.StringIO):
+        def close(self):
+            if not self.closed:
+                new = self.getvalue()
+                try:
+                    with open(path) as f:
+                        same = f.read() == new
+                except OSError:
+                    same = False
+                if not same:
+                    with open(path, "w") as f:
+                        f.write(new)
+            super().close()
+        def __exit__(self, *a):
+            self.close()
+    return F()
+
+
 FUNC = re.compile(r"^void (sub_[0-9A-Fa-f]+)(_gen)?\(void\)\s*$")
 DIRECT = re.compile(r"RECOMP_ABI_CALL\(\s*0x[0-9A-Fa-f]+u?\s*,\s*(sub_[0-9A-Fa-f]+)\s*\)")
 PLAIN_CALL = re.compile(r"\b(sub_[0-9A-Fa-f]+)\(\);")
@@ -100,7 +122,7 @@ def main():
                     t |= extra
                     changed = True
     small = sorted(n for n in known if len(touched[n]) < len(FULL))
-    with open(out_path, "w") as o:
+    with open_if_changed(out_path) as o:
         for n in small:
             t = touched[n]
             o.write("%s %s xmm=%s fp=%d\n" % (n, ",".join(r for r in lr.REGS if r in t),

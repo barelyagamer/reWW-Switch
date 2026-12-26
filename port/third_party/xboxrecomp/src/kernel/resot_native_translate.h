@@ -35,7 +35,30 @@ static inline void resot_vsh_operand(char *out,size_t cap,uint32_t source,uint32
 /* nofog: the fog output is 1.0 (no fog) -- the console drew translated fog as
  * flat silver on characters and some scenery (runs 15-25), vs_uber's looked
  * right; the user prefers this look. */
-static inline char *resot_translate_vertex_dialect_x(const char *head,const uint32_t *words,uint32_t count,int hlsl,int exact,int nofog)
+/* reT2T: the constants a packed program reads, in rising order: map[n] is the register, slot[register] its place n. Returns how many;
+ * 0 when it addresses them relative to a0 (then it may read any of them). What is an operand is what the statements below use:
+ * a in every MAC, b from MUL on (not ADD), cc in ADD, MAD and every ILU. */
+static inline uint32_t resot_vsh_const_map(const uint32_t *words,uint32_t count,uint8_t map[192],uint8_t slot[192])
+{
+    uint8_t used[192]={0};
+    uint32_t n=0;
+    memset(slot,0,192);
+    for(uint32_t i=0;i<count;i++) {
+        const uint32_t *w=words+i*4;
+        uint32_t op=w[0],mac=op&15,ilu=(op>>4)&7,ci=(w[1]>>8)&255;
+        uint32_t a=w[2]&3,b=(w[2]>>16)&3,c=w[3]&3;
+        int reads=(mac && (a==3 || !a)) || (mac>=2 && mac<=12 && mac!=3 && (b==3 || !b)) || ((ilu || mac==3 || mac==4) && (c==3 || !c));
+        if(reads) {
+            if(op&0x2000000) return 0;
+            used[ci<192?ci:0]=1;
+        }
+        if(op&0x4000000) break;
+    }
+    for(uint32_t i=0;i<192;i++) if(used[i]) { slot[i]=(uint8_t)n; map[n++]=(uint8_t)i; }
+    if(!n) map[n++]=0;
+    return n;
+}
+static inline char *resot_translate_vertex_dialect_d(const char *head,const uint32_t *words,uint32_t count,int hlsl,int exact,int nofog,const uint8_t *slot)
 {
     static const char *const macs_hlsl[]={
         "a","a","a*b","a+cc","a*b+cc","dot(a.xyz,b.xyz).xxxx",
@@ -52,10 +75,8 @@ static inline char *resot_translate_vertex_dialect_x(const char *head,const uint
     static const char *const macs_glsl[]={
         "a","a","a*b","a+cc","a*b+cc","vec4(dot(a.xyz,b.xyz))",
         "vec4(dot(a.xyz,b.xyz)+b.w)","vec4(dot(a,b))","vec4(1.0,a.y*b.y,a.z,b.w)",
-        "vec4(a.x<b.x?a.x:b.x,a.y<b.y?a.y:b.y,a.z<b.z?a.z:b.z,a.w<b.w?a.w:b.w)",
-        "vec4(a.x>=b.x?a.x:b.x,a.y>=b.y?a.y:b.y,a.z>=b.z?a.z:b.z,a.w>=b.w?a.w:b.w)",
-        "vec4(a.x<b.x?1.0:0.0,a.y<b.y?1.0:0.0,a.z<b.z?1.0:0.0,a.w<b.w?1.0:0.0)",
-        "vec4(a.x>=b.x?1.0:0.0,a.y>=b.y?1.0:0.0,a.z>=b.z?1.0:0.0,a.w>=b.w?1.0:0.0)","a","a","a"
+        /* reT2T: MIN, MAX, SLT, SGE without conditions (nv2a_hw_d3d11.inc, s_hw_hlsl_vs_common) */
+        "min(a,b)","max(a,b)","vec4(lessThan(a,b))","vec4(greaterThanEqual(a,b))","a","a","a"
     };
     static const char *const ilus_glsl[]={
         "cc","cc","vec4(vsh_rcp(cc.x))","vec4(vsh_rcc(cc.x))","vec4(1.0/sqrt(abs(cc.x)))",
@@ -86,12 +107,13 @@ static inline char *resot_translate_vertex_dialect_x(const char *head,const uint
         uint32_t op=w[0],mac=op&15,ilu=(op>>4)&7,td=(op>>15)&15,oa=w[1]&255;
         uint32_t ci=(w[1]>>8)&255,vin=(w[1]>>16)&7;
         char a[96],b[96],c[96];
+        if(slot) ci=slot[ci<192?ci:0]; /* reT2T: resot_vsh_const_map */
         resot_vsh_operand(a,sizeof a,w[2]&65535,ci,vin,(op&0x2000000)!=0,constants);
         resot_vsh_operand(b,sizeof b,w[2]>>16,ci,vin,(op&0x2000000)!=0,constants);
         resot_vsh_operand(c,sizeof c,w[3]&65535,ci,vin,(op&0x2000000)!=0,constants);
         if(exact && !hlsl)
             RESOT_VS_EMIT("{ vec4 a=%s,b=%s,cc=%s; vec4 m=%s%s%s,l=%s%s%s;\n",a,b,c,
-                          mac>=2 && mac<=12?"vsh_x(":"",macs[mac],mac>=2 && mac<=12?")":"",
+                          mac>=2 && mac<=8?"vsh_x(":"",macs[mac],mac>=2 && mac<=8?")":"", /* reT2T: 9-12 do not round */
                           ilu>=2?"vsh_x(":"",ilus[ilu],ilu>=2?")":"");
         else
             RESOT_VS_EMIT("{ %s a=%s,b=%s,cc=%s; %s m=%s,l=%s;\n",hlsl?"float4":"vec4",a,b,c,hlsl?"float4":"vec4",macs[mac],ilus[ilu]);
@@ -120,6 +142,10 @@ static inline char *resot_translate_vertex_dialect_x(const char *head,const uint
     }
 #undef RESOT_VS_EMIT
     free(out); return NULL;
+}
+static inline char *resot_translate_vertex_dialect_x(const char *head,const uint32_t *words,uint32_t count,int hlsl,int exact,int nofog)
+{
+    return resot_translate_vertex_dialect_d(head,words,count,hlsl,exact,nofog,NULL);
 }
 static inline char *resot_translate_vertex_dialect(const char *head,const uint32_t *words,uint32_t count,int hlsl)
 {

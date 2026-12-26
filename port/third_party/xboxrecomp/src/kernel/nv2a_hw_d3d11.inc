@@ -96,7 +96,7 @@ static int ng_effect_source(uint32_t offset,uint32_t w,uint32_t h); /* RE-SoT: r
 static void hw_diag_sample(void); /* RE-SoT: shared host diagnostics, either GPU encoder. */
 void nv2a_hw_flush_present(void); /* RE-SoT: native encoder shares deferred presentation. */
 static volatile LONG s_hw_backend;
-int nv2a_hw_backend(void) { return (int)InterlockedCompareExchange(&s_hw_backend, 0, 0); }
+int nv2a_hw_backend(void) { return (int)__atomic_load_n(&s_hw_backend, __ATOMIC_ACQUIRE); }
 
 extern void *xbox_FramebufferWindowHandle(void);
 extern void  xbox_FramebufferWindowHwMode(int on);
@@ -225,6 +225,7 @@ static struct {
     int vsync, cpu_vsh;
     float aspect;                       /* shown width / height */
     float widen;                        /* host surface width multiple over 4:3 */
+    int native_wide;                    /* reT2T: the game draws for 16:9 itself (RESOT_NATIVE_WIDE): its 2D is never squeezed */
     CRITICAL_SECTION lock;
     HWND hwnd;
     ID3D11Device *dev;
@@ -375,7 +376,17 @@ static void hw_visibility_method(uint32_t method, uint32_t value, uint64_t stamp
  * interpolating them. With a widened picture (ws.x < 1) a vertex that arrives
  * with w == 1 belongs to the title's 2D: it keeps its 4:3 size around the
  * centre, unless it sits on the surface's edge (full-screen fades and
- * post-processing quads, which must keep covering everything). */
+ * post-processing quads, which must keep covering everything).
+ *
+ * reT2T: no "if", "?:" or "&&" in here, nor in the helpers of
+ * s_hw_hlsl_vsp_head that the translated programs use. On the Switch each of
+ * them became a compare into a predicate register and an instruction guarded
+ * by it, and on the console (never in an emulator) one batch of 32 vertices in
+ * some tens of thousands runs the guarded instruction with the predicate's old
+ * value: max(N.L, 0) then used the result of the game's fog start test before
+ * it, so every corner beyond 9.95 m lost its light for one picture (videos of
+ * 2026-12-25, the Labyrinth). A comparison as a number (0.0 or 1.0), min and
+ * max need no predicate, and are fewer instructions. */
 static const char s_hw_hlsl_vs_common[] =
 "cbuffer VSC : register(b0) { float4 vp; float4 fogp; float4 ws; float4 vpad; float4 cur[16];\n"
 "                             float4 c[192]; };\n"
@@ -385,19 +396,21 @@ static const char s_hw_hlsl_vs_common[] =
 "            float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3; };\n"
 "VO vs_finish(float4 p, float4 d0, float4 d1, float fog, float4 t0, float4 t1, float4 t2, float4 t3) {\n"
 "  VO o; float w = p.w; float x = p.x, y = p.y;\n"
-"  bool flat = abs(w - 1.0) < 0.0001;\n"
-"  if (ws.x != 1.0 && flat && x > ws.z && x < ws.y - ws.z)\n"
-"    x = (x - 0.5 * ws.y) * ws.x + 0.5 * ws.y;\n"
+"  float flat = float(abs(w - 1.0) < 0.0001);\n"
+"  float inside = flat * float(x > ws.z) * float(x < ws.y - ws.z);\n"
+"  x = x + inside * ((ws.x - 1.0) * (x - 0.5 * ws.y));\n"
 /* RE-SoT: HUD width is already corrected by the projection. Only translate
  * it towards its side of the screen (hw_hud_shift); ws.w is zero for other
  * batches. */
-"  if (flat) x += ws.w;\n"
+"  x = x + flat * ws.w;\n"
 /* RE-SoT: afc13cc removed the global clamp to fix eye-crossing scene
  * triangles. Depthless RGB565 shadow casters still need the old clamp:
  * both XBEs declare Z16 there but emit screen Z outside 0..65535. These
  * passes have no depth surface/test; clipping their Z erases silhouettes.
- * vp.w is set only for the independently traced caster state below. */
-"  float z = p.z * vp.z; if (vp.w > 0.5) z = saturate(z);\n"
+ * vp.w is set only for the independently traced caster state below.
+ * reT2T: the limits are 0 and 1 for them (vpad.w 0), and out of reach for
+ * everything else (vpad.w 1e30; ng_constants). */
+"  float z = min(max(p.z * vp.z, -vpad.w), 1.0 + vpad.w);\n"
 /* RE-SoT: reconstruct the homogeneous depth plane before GPU clipping.
  * Clamping screen z per vertex bends triangles crossing the eye/near plane,
  * so geometry behind the camera can occlude floors and walls in front.
@@ -410,16 +423,14 @@ static const char s_hw_hlsl_vs_common[] =
 /* A translated vertex program: this, the attribute mapping, the body from
  * nv2a_vsh_emit_hlsl, then s_hw_hlsl_vsp_tail. The helpers follow
  * nv2a_vsh_interp.c's run_ilu and fog_factor above. */
-static const char s_hw_hlsl_vsp_head[] =
+static const char s_hw_hlsl_vsp_head[] = /* reT2T: helpers without conditions, see s_hw_hlsl_vs_common */
 "struct PI { float4 a0:ATTR0; float4 a1:ATTR1; float4 a2:ATTR2; float4 a3:ATTR3;\n"
 "            float4 a4:ATTR4; float4 a5:ATTR5; float4 a6:ATTR6; float4 a7:ATTR7; };\n"
 "static const float VSH_INF = asfloat(0x7F800000);\n"
-"float vsh_rcp(float x) { return x == 0.0 ? VSH_INF : 1.0 / x; }\n"
-"float vsh_rcc(float x) {\n"
+"float vsh_rcp(float x) { return 1.0 / (x + vpad.x); }\n" /* -0 + 0 = +0: 1/0 is +infinity as on the NV2A */
+"float vsh_rcc(float x) {\n" /* 2^-64 .. 2^64, keeping the sign */
 "  float f = 1.0 / x;\n"
-"  if (abs(f) < 5.42101e-20) f = f < 0.0 ? -5.42101e-20 : 5.42101e-20;\n"
-"  if (abs(f) > 1.884467e19) f = f < 0.0 ? -1.884467e19 : 1.884467e19;\n"
-"  return f; }\n"
+"  return asfloat((asuint(f) & 0x80000000u) | asuint(min(max(abs(f), 5.4210109e-20), 1.8446744e19))); }\n"
 "float4 vsh_log(float4 cc) {\n"
 "  float ax = abs(cc.x); float4 r = cc;\n"
 "  if (ax == 0.0) { r.x = -VSH_INF; r.z = -VSH_INF; r.y = 1.0; }\n"
@@ -429,7 +440,7 @@ static const char s_hw_hlsl_vsp_head[] =
 "  float nl = max(cc.x, 0.0), nh = max(cc.y, 0.0);\n"
 "  float pw = clamp(cc.w, -127.9961, 127.9961);\n"
 "  return float4(1.0, nl, cc.x > 0.0 ? pow(nh, pw) : 0.0, 1.0); }\n"
-"int vsh_cidx(int i) { return (i < 0 || i >= 192) ? 0 : i; }\n"
+"int vsh_cidx(int i) { return int(min(uint(i), 191u)); }\n"
 "float vsh_fog(float d) {\n"
 "  if (fogp.w < 0.5) return 1.0;\n"
 "  float f; uint mode = (uint)fogp.z;\n"
@@ -1010,6 +1021,11 @@ static volatile LONG s_drs_percent = 100;
  * screen's right/bottom edge for a camera shot (console videos; Ryujinx with
  * RESOT_DYNAMIC_RES_WALK). The glow is a blur, so its resolution is not seen.
  * RESOT_GLOW_DRS=1 lets it follow the steps again. */
+/* reT2T: where the glow chain's targets are (physical). Warrior Within: 0x0078D000 up to 0x008C0000.
+ * The Two Thrones: 0x00789000, the same levels in one 640x472 target (boot12..live1: 320x240 at line 0, 160x120 at 240,
+ * 80x60 at 360, 40x30 at 420, 20x15 at 450, 10x7 at 465 = 0x008ABA00). */
+#define REWW_GLOW_BASE 0x0078D000u
+#define REWW_GLOW_END  0x008C0000u
 static uint32_t s_hw_scale_offset;
 static int hw_drs_exempt(void)
 {
@@ -1017,15 +1033,16 @@ static int hw_drs_exempt(void)
     static int follow = -1;
     uint32_t o = s_hw_scale_offset & 0x0FFFFFFFu;
     if (follow < 0) { const char *e = getenv("RESOT_GLOW_DRS"); follow = e && *e == '1'; }
-    return !follow && o >= 0x0078D000u && o < 0x008B9000u;
+    return !follow && o >= REWW_GLOW_BASE && o < 0x008B9000u;
 #else
     return 0;
 #endif
 }
 static int hw_render_percent(void)
 {
-    int p=(int)InterlockedCompareExchange(&s_render_percent,0,0);
-    int d=(int)InterlockedCompareExchange(&s_drs_percent,0,0);
+    /* reT2T: plain reads: asked several times a draw, and an exchange is an exclusive store with two barriers */
+    int p=(int)__atomic_load_n(&s_render_percent,__ATOMIC_RELAXED);
+    int d=(int)__atomic_load_n(&s_drs_percent,__ATOMIC_RELAXED);
     if (p && d>0 && d<100 && !hw_drs_exempt()) p=(p*d+50)/100;
     return p;
 }
@@ -1040,7 +1057,7 @@ void xbox_SetPostProcessingQuality(int quality)
     if(InterlockedExchange(&s_post_quality,quality)!=quality)
         fprintf(stderr,"[VIDEO] graphics preset %d (0 debug off, 1 reduced, 2 standard, 3 full)\n",quality);
 }
-static int hw_post_quality(void) { return (int)InterlockedCompareExchange(&s_post_quality,0,0); }
+static inline int hw_post_quality(void) { return (int)__atomic_load_n(&s_post_quality,__ATOMIC_RELAXED); }
 /* RE-SoT: only proven fullscreen chains may be omitted as screen effects.
  * Auxiliary-target resolution has its own shared budget below; shadows have
  * a separate producer/consumer test and must not enter this chain registry. */
@@ -1206,6 +1223,8 @@ static int hw_init(void)
     }
     s_hw.widen = s_hw.aspect / (4.0f / 3.0f);
     if (s_hw.widen < 1.0f) s_hw.widen = 1.0f;
+    e = getenv("RESOT_NATIVE_WIDE");
+    s_hw.native_wide = e && *e == '1' && s_hw.widen > 1.0f;
 
 #if !RESOT_HW_D3D11
     /* RE-SoT (Android): the host's window already fills the screen, and the
@@ -1672,6 +1691,7 @@ static uint32_t hw_crc_words(const uint32_t *w, uint32_t n, uint32_t step, uint3
     if (step == 1) {
         uint64_t q0, q1, q2, q3;
         for (; i + 8 <= n; i += 8) {
+            __builtin_prefetch(w + i + 80);
             memcpy(&q0, w + i, 8); memcpy(&q1, w + i + 2, 8); memcpy(&q2, w + i + 4, 8); memcpy(&q3, w + i + 6, 8);
             a = __crc32cd(a, q0); b = __crc32cd(b, q1); c = __crc32cd(c, q2); d = __crc32cd(d, q3);
         }
@@ -1795,6 +1815,11 @@ static void hw_decode_texture(const Texture *t, uint32_t face, uint32_t *px)
     if (hw_tex_blank_on()) {
         uint32_t first;
         if (!sample_tex(t, face, 0, 0, &first)) {
+            static uint8_t told[256];
+            if (!told[t->color & 255]) {
+                told[t->color & 255] = 1;
+                fprintf(stderr, "[TEX] format %02X (%ux%u at %08X) is not known: drawn plain white\n", t->color, t->width, t->height, t->offset);
+            }
             memset(px, 0xFF, (size_t)t->width * t->height * 4);
             s_hw_decode_blank = 1;
             return;
@@ -2223,6 +2248,7 @@ static HwSurface *hw_bind_draw_state(const HwVsp *prog)
     hdr[0] = 2.0f / (float)s->w; hdr[1] = 2.0f / (float)s->h;
     hdr[2] = 1.0f / (float)hw_zmax_bits();
     hdr[3] = (float)hw_depthless_shadow(); /* RE-SoT: retain pre-afc13cc depthless caster coverage. */
+    hdr[15] = hdr[3] > 0.5f ? 0.0f : 1e30f; /* reT2T: vpad.w, the limits of z */
     hdr[4] = s_gpu.fog_param[0]; hdr[5] = s_gpu.fog_param[1];
     hdr[6] = (float)s_gpu.fog_mode; hdr[7] = s_gpu.fog_enable ? 1.0f : 0.0f;
     {
@@ -2233,7 +2259,7 @@ static HwSurface *hw_bind_draw_state(const HwVsp *prog)
          * The 3D needs nothing here: the target's hooks widen the title's
          * own projection (src/<target>/target_hooks.c). */
         int main_view = s->w == 640 && s_gpu.clip_w == 640 && s_gpu.clip_h >= 448;
-        hdr[8] = main_view && !s_hw.batch_full_width ? 1.0f / s_hw.widen : 1.0f;
+        hdr[8] = main_view && !s_hw.batch_full_width && !s_hw.native_wide ? 1.0f / s_hw.widen : 1.0f;
         /* RE-SoT: demo pause layers have already passed through the Hor+
          * projection. Undo that narrowing, rather than narrowing them again. */
         if (main_view && s_hw.batch_projected_screen)
@@ -2846,8 +2872,10 @@ static void hw_classify_screen(float left, float right, float top, float bottom)
      * pieces move: flat, no depth test, blended, small textures, left of the
      * centre in the top band of the narrowed 4:3 frame. They keep their 4:3
      * proportions (no second squeeze) and move to the left edge (hw_hud_shift).
-     * RECOMP_HW_HUD_EDGE=0 leaves them inside the 4:3 frame. */
-    if (s_hw.widen > 1.0f && !s_gpu.depth_test && s_gpu.blend_enable
+     * RECOMP_HW_HUD_EDGE=0 leaves them inside the 4:3 frame.
+     * reT2T: not with native_wide: the game places its own 16:9 display, and the
+     * rule moved single title letters 80 units left ("E  Cr ate New Profile"). */
+    if (s_hw.widen > 1.0f && !s_hw.native_wide && !s_gpu.depth_test && s_gpu.blend_enable
         && !s_hw.batch_full_width && !s_hw.batch_projected_screen
         && s_gpu.texs[0].width <= 128 && s_gpu.texs[0].height <= 128
         && left >= 320.0f - 320.0f / s_hw.widen - 0.5f && right <= 260.0f
@@ -2866,7 +2894,7 @@ static void hw_classify_screen(float left, float right, float top, float bottom)
     {
         static int wide_fades = -1;
         if (wide_fades < 0) { const char *e = getenv("RESOT_WIDE_FADES"); wide_fades = !(e && *e == '0'); }
-        if (wide_fades && s_hw.widen > 1.0f && !s_gpu.depth_test && !s_hw.batch_full_width
+        if (wide_fades && s_hw.widen > 1.0f && !s_hw.native_wide && !s_gpu.depth_test && !s_hw.batch_full_width
             && fabsf((right - left) - 640.0f / s_hw.widen) < 2.0f
             && fabsf((left + right) * 0.5f - 320.0f) < 2.0f
             && top <= 1.0f && bottom >= 479.0f) {
@@ -3337,7 +3365,7 @@ static int hw_draw_program_batch(void)
      * distinguish these from smaller UI widgets. */
     s_hw.batch_full_width = s_hw.batch_projected_screen = s_hw.batch_hud = 0;
     s_hw.batch_projected_2d = 0;
-    if (s_hw.widen > 1.0f && s_gpu.clip_w == 640 && s_gpu.clip_h >= 448) {
+    if (s_hw.widen > 1.0f && !s_hw.native_wide && s_gpu.clip_w == 640 && s_gpu.clip_h >= 448) {
         float in[NV2A_VSH_INPUTS][4], lo = 1e9f, hi = -1e9f;
         float top = 1e9f, bottom = -1e9f;
         Nv2aVshOutput o;
@@ -3630,15 +3658,15 @@ static void hw_draw_batch(const Nv2aVshOutput *v, uint32_t n)
 
     {
     LARGE_INTEGER t0, t1;
-    QueryPerformanceCounter(&t0);
+    t0.QuadPart = 0;
+    if (NG_TIMING || !ng_active()) QueryPerformanceCounter(&t0);
     EnterCriticalSection(&s_hw.lock);
     if (ng_active()) {
         NG_SECT_BEGIN(NG_SECT_CPUDRAW);
         ng_draw(o, count);
         NG_SECT_END(NG_SECT_CPUDRAW);
         LeaveCriticalSection(&s_hw.lock);
-        QueryPerformanceCounter(&t1);
-        s_hw_stat_draw_ticks += (uint64_t)(t1.QuadPart - t0.QuadPart);
+        if (t0.QuadPart) { QueryPerformanceCounter(&t1); s_hw_stat_draw_ticks += (uint64_t)(t1.QuadPart - t0.QuadPart); }
         return;
     }
 #if RESOT_HW_D3D11

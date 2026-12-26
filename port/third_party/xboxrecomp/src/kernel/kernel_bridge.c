@@ -739,7 +739,17 @@ static void bridge_NtClose(void)
             /* RE-SoT: free POSIX profile searches before malloc can reuse h. */
             xbox_dir_context_drop(h);
 #endif
+#if defined(__SWITCH__)
+            {   /* reT2T: the filler file of a save is written behind the game (kernel_file.c) */
+                extern void *resot_filler_take(HANDLE);
+                extern void resot_filler_start(void *);
+                void *job = resot_filler_take(h);
+                CloseHandle(h);
+                resot_filler_start(job);
+            }
+#else
             CloseHandle(h);
+#endif
         }
     }
     g_eax = 0; /* STATUS_SUCCESS */
@@ -854,6 +864,44 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
     }
 
     if (align < 4096) align = 4096;
+    /* RE-SoT (2026-12-08): honour HighestAcceptableAddress as the real kernel does
+     * (see xbox_ContiguousAllocBelow). D3D's visibility-report pages ask for below
+     * 16 MB; placed above, their 24-bit GET_REPORT offsets wrapped into the ring.
+     * RESOT_TEST_CONTIG_IGNORE_LIMIT=1 (test only): the old behaviour, with limited
+     * blocks pushed above 16 MB on purpose, to reproduce that. */
+    if (high < XBOX_CONTIG_SIZE - 1u) {
+        extern uint32_t xbox_ContiguousAllocBelow(uint32_t, uint32_t, uint32_t, int *);
+        static int test_ignore = -1;
+        static unsigned told;
+        int honoured = 1;
+        if (test_ignore < 0) {
+            const char *e = getenv("RESOT_TEST_CONTIG_IGNORE_LIMIT");
+            test_ignore = e && atoi(e) != 0;
+        }
+        if (test_ignore) {
+            /* push the arena past 16 MB + 0x80000 with filler blocks from its top, so
+             * this block's low 24 bits land 0x80000 into the ring, as in the player's
+             * session (freed gaps are not used: they are lower) */
+            extern uint32_t xbox_ContiguousAllocFromTop(uint32_t, uint32_t);
+            uint32_t used = xbox_ContiguousAllocatedBytes();
+            if (used < 0x00FC0000u) {            /* up to the low reserve ... */
+                (void)xbox_ContiguousAllocFromTop(0x00FC0000u - used, 4096);
+                used = xbox_ContiguousAllocatedBytes();
+            }
+            if (used < 0x01000000u) {            /* ... past it (it is skipped) ... */
+                (void)xbox_ContiguousAllocFromTop(0x00080000u, 4096);
+            } else if (used < 0x01080000u) {     /* ... or up to 16 MB + 0x80000 */
+                (void)xbox_ContiguousAllocFromTop(0x01080000u - used, 4096);
+            }
+            xbox_va = xbox_ContiguousAllocFromTop(size, align);
+            honoured = 0;
+        } else {
+            xbox_va = xbox_ContiguousAllocBelow(size, align, XBOX_PHYSICAL_MIRROR_BASE + high + 1u, &honoured);
+        }
+        if (told++ < 16 || !honoured)
+            fprintf(stderr, "  [CONTIG] below 0x%08X: %u bytes -> 0x%08X%s\n", high, size, xbox_va,
+                    honoured ? "" : (test_ignore ? " (TEST: limit ignored)" : " (limit NOT honoured)"));
+    } else
     xbox_va = xbox_ContiguousAlloc(size, align);
 
     if (KERNEL_LOG_ON_HALF()) {
@@ -1427,6 +1475,9 @@ static void bridge_HalReturnToFirmware(void)
                     waited);
     }
 
+#if defined(__SWITCH__)
+    { extern void resot_filler_wait(void); resot_filler_wait(); }
+#endif
     xbox_HalReturnToFirmware(routine);
 }
 
@@ -1666,9 +1717,44 @@ void xbox_GuestSetEvent(uint32_t guest_va)
         BRIDGE_MEM32(guest_va + 4) = 1;   /* not waited on yet: the wait reads it */
 }
 
+/* reT2T, RESOT_VERTEX_WATCH=1 (a test): who in D3D slept for a fence, by the two return addresses above BlockOnTime (0x00495800) */
+static struct { uint32_t a, b, n, us; } s_fence_by[16];
+static void fence_wait_by(uint32_t us)
+{
+    extern int g_nv2a_vertex_watch;
+    uint32_t r[2] = { 0, 0 }, n = 0, k;
+    if (__builtin_expect(g_nv2a_vertex_watch <= 0, 1)) return;
+    for (k = 1; k < 64 && n < 2; k++) {
+        const uint32_t w = BRIDGE_MEM32(g_esp + k * 4);
+        if (w >= 0x0048C000u && w < 0x004A0000u && !(w >= 0x004953A0u && w < 0x00495970u)) r[n++] = w;     /* D3D's own code only */
+    }
+    for (k = 0; k < 16 && s_fence_by[k].n; k++) if (s_fence_by[k].a == r[0] && s_fence_by[k].b == r[1]) break;
+    if (k == 16) k = 15;
+    s_fence_by[k].a = r[0]; s_fence_by[k].b = r[1]; s_fence_by[k].n++; s_fence_by[k].us += us;
+}
+void ret2t_fence_wait_report(long frames)
+{
+    if (!s_fence_by[0].n) return;
+    fprintf(stderr, "[DIRECT] slept for a fence from:");
+    for (int k = 0; k < 16 && s_fence_by[k].n; k++) {
+        fprintf(stderr, " %08X<%08X %u times %.2f ms;", s_fence_by[k].a, s_fence_by[k].b, s_fence_by[k].n, s_fence_by[k].us / 1000.0 / (frames ? frames : 1));
+        s_fence_by[k].n = s_fence_by[k].us = 0;
+    }
+    fprintf(stderr, " a frame\n");
+}
+
 /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
 extern uint32_t xbox_Nv2aNotifyEventVa(void);
 extern int xbox_Nv2aCaughtUp(void);
+extern long xbox_Nv2aKicksIssued(void);
+extern int xbox_Nv2aKicksReached(long upto);
+volatile uint32_t g_ret2t_fence_waits, g_ret2t_fence_wait_us;   /* reT2T: for the report in nv2a_direct.inc */
+static int fence_event_reset(void)   /* RESOT_FENCE_EVENT=0: the wait as it was, for comparison */
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_FENCE_EVENT"); on = !(e && *e == '0'); }
+    return on;
+}
 static void bridge_KeWaitForSingleObject(void)
 {
     uint32_t object = STACK_ARG(0);
@@ -1689,9 +1775,22 @@ static void bridge_KeWaitForSingleObject(void)
              * executor has consumed everything, which the GPU interrupt
              * would also mean. The title's own timeout is NULL here. */
             static int caught;
+            /* reT2T: D3D takes the event back by writing 0 to its SignalState before every wait (0x004E986A). The host's event stayed set after the
+             * first wait, so every later one ended at once: whatever D3D wanted to be drawn first (a vertex or index buffer, a texture about to be
+             * written again) was written over while the executor still needed it. Seen as fire and smoke with the corners of another effect: hard
+             * bright squares for half a second. So bring the host's event in line first, as for every other event below. */
+            LARGE_INTEGER t0, t1, freq;
+            long upto = xbox_Nv2aKicksIssued();   /* the fence is in one of the submissions made so far */
+            QueryPerformanceCounter(&t0);
+            if (fence_event_reset() && BRIDGE_MEM32(object + 4) == 0) {
+                ResetEvent(ge);
+                if (BRIDGE_MEM32(object + 4) != 0)     /* set meanwhile */
+                    SetEvent(ge);
+            }
             for (;;) {
                 if (BRIDGE_MEM32(object + 4) || WaitForSingleObject(ge, 2) == WAIT_OBJECT_0)
                     break;
+                if (xbox_Nv2aKicksReached(upto)) break;   /* passed before D3D had put its NO_OPERATION there */
                 if (xbox_Nv2aCaughtUp()) {
                     if (caught++ < 8)
                         fprintf(stderr, "  [KERNEL] D3D notify event 0x%08X: executor caught up, released\n", object);
@@ -1700,6 +1799,9 @@ static void bridge_KeWaitForSingleObject(void)
             }
             BRIDGE_MEM32(object + 4) = 1;
             SetEvent(ge);
+            QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&freq);
+            g_ret2t_fence_waits++; g_ret2t_fence_wait_us += (uint32_t)((t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart);
+            fence_wait_by((uint32_t)((t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart));
             g_eax = 0;   /* STATUS_SUCCESS */
             return;
         }
@@ -4250,6 +4352,12 @@ static void bridge_NtDeviceIoControlFile(void)
         size.QuadPart = 0;
         if (h && h != INVALID_HANDLE_VALUE)
             GetFileSizeEx(h, &size);
+#if defined(__SWITCH__)
+        {   /* reT2T: the images are small files (kernel_file.c); the game is told the partition's own size */
+            extern long long xbox_PartitionImageSize(HANDLE h);
+            if (h && h != INVALID_HANDLE_VALUE && xbox_PartitionImageSize(h)) size.QuadPart = xbox_PartitionImageSize(h);
+        }
+#endif
         BRIDGE_MEM32(out_va +  0) = 0;                       /* StartingOffset */
         BRIDGE_MEM32(out_va +  4) = 0;
         BRIDGE_MEM32(out_va +  8) = (uint32_t)size.LowPart;  /* PartitionLength */
@@ -9926,7 +10034,12 @@ static void kernel_thunk_dispatch_body(void)
 
     {
         static DWORD last_summary_tick = 0;
+#if defined(__SWITCH__)
+        /* reT2T: a line every 30 s needs no clock read at every kernel call */
+        DWORD now = (g_kernel_call_count & 63) ? last_summary_tick : GetTickCount();
+#else
         DWORD now = GetTickCount();
+#endif
         if (last_summary_tick == 0) last_summary_tick = now;
 #if defined(__SWITCH__)
         /* RE-SoT: 30 s on the console: the lines are flushed to the SD card
@@ -10064,6 +10177,37 @@ static void kernel_thunk_dispatch_body(void)
  * Look up a kernel thunk by synthetic VA.
  * Called as a fallback when recomp_lookup() returns NULL.
  */
+#if defined(__SWITCH__)
+/* reT2T: RtlEnter/LeaveCriticalSection are nine in ten of the game's kernel calls (~200 a frame in play, far more while it loads).
+ * They need nothing of the dispatcher but its stack: return address noted and popped, one argument. The lifted code keeps these two
+ * in its memo of indirect calls (compat/icall_short.h) like routines of the game. RESOT_FAST_CS=0: the dispatcher, as before. */
+static void direct_RtlEnterCriticalSection(void)
+{
+    const uint32_t cs = BRIDGE_MEM32(g_esp + 4);
+    g_xbox_kernel_caller = BRIDGE_MEM32(g_esp);
+    g_esp += 8;
+    xbox_RtlEnterCriticalSection(XBOX_TO_NATIVE(cs));
+    g_eax = 0;
+}
+static void direct_RtlLeaveCriticalSection(void)
+{
+    const uint32_t cs = BRIDGE_MEM32(g_esp + 4);
+    g_esp += 8;
+    xbox_RtlLeaveCriticalSection(XBOX_TO_NATIVE(cs));
+    g_eax = 0;
+}
+recomp_func_t resot_kernel_direct(uint32_t xbox_va)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_FAST_CS"); on = !(e && *e == '0') && !guest_cpu_enabled(); }
+    if (!on || xbox_va < KERNEL_VA_BASE || xbox_va >= KERNEL_VA_END) return NULL;
+    switch (g_slot_ordinals[(xbox_va - KERNEL_VA_BASE) / 4]) {
+    case 277: return direct_RtlEnterCriticalSection;
+    case 294: return direct_RtlLeaveCriticalSection;
+    default: return NULL;
+    }
+}
+#endif
 recomp_func_t recomp_lookup_kernel(uint32_t xbox_va)
 {
     if (xbox_va >= KERNEL_VA_BASE && xbox_va < KERNEL_VA_END) {

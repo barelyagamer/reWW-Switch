@@ -48,6 +48,9 @@ extern RESOT_TLS double g_fp_stack[8];
 extern RESOT_TLS int g_fp_top;
 
 static void cheats_frame(void);   /* below; once a frame, on the title thread */
+#if defined(__SWITCH__)
+static void live_frame(void);     /* test aid, end of this file */
+#endif
 
 void sub_0047F548_enter(void)
 {
@@ -59,6 +62,9 @@ void sub_0047F548_enter(void)
     if (GMEM32(g_esp) != 0x000DA6ACu)  /* return of the call at 0x000DA6A7 */
         return;
     cheats_frame();
+#if defined(__SWITCH__)
+    live_frame();
+#endif
     {   /* reWW combo test: RESOT_WW_REFRESH=60 gives the game the refresh it never
          * gets, so it takes its own fixed step (1e6 / (60 >> 1) = 33333 us per frame,
          * as on the Xbox) from the next frame on. */
@@ -891,31 +897,15 @@ void sub_0049AD90(void)
     sub_0049AD90_gen();
 }
 
-/* reWW: camera Rotation reads the modern way (console report 2026-12-18).
- * WW's Camera options hold Free Look at settings+0xE and Rotation at +0xF
- * (settings object 0x0091F28C, 1 = Normal, 0 = Inverted; defaults all 1 in
- * sub_0001B340). sub_0001B3F0 hands both to the camera (event 0x7D0 Free Look,
- * 0x7D1 Rotation). Measured in Ryujinx (frame shifts): with Rotation Normal a
- * push right swings the third-person camera so the view turns LEFT (the old
- * orbit style, which feels inverted today); with Inverted it turns right.
- * Up/down and Free Look already move the modern way. So the camera is handed
- * the opposite Rotation: Normal (the default) turns the view with the stick.
- * The stored option is put back at once, so the menu and the save keep the
- * game's own value. The game reloads the options from the save at story
- * events (sub_0001B590, bits 2/3 of the packed word), which used to drop a
- * menu change back to the inverted-feeling default; that default is now the
- * modern one. RESOT_CAMERA_CLASSIC=1 keeps the original behaviour. */
+/* reWW: camera options, see "Camera direction" at the end of this file. sub_0001B3F0 (this = esi, the settings object
+ * 0x0091F28C) hands the options that changed to the camera; only a log line here. */
 extern void sub_0001B3F0_gen(void);
 void sub_0001B3F0(void)
 {
-    static int classic = -1;
-    uint8_t rot;
-    if (classic < 0) { const char *e = getenv("RESOT_CAMERA_CLASSIC"); classic = e && *e == '1'; }
-    rot = GMEM8(0x0091F29Bu);
-    if (classic || rot > 1) { sub_0001B3F0_gen(); return; }
-    GMEM8(0x0091F29Bu) = (uint8_t)!rot;
+    if (GMEM8(g_esi + 0x14u))
+        fprintf(stderr, "[CAMERA] options to the camera: Free Look %s, Rotation %s\n", GMEM8(g_esi + 0xEu) ? "Normal" : "Inverted",
+                GMEM8(g_esi + 0xFu) ? "Normal" : "Inverted");
     sub_0001B3F0_gen();
-    GMEM8(0x0091F29Bu) = rot;
 }
 
 /* reWW (speed: movies ~24 fps on the console, console run 4 / profile 1: Bink's
@@ -1263,4 +1253,478 @@ void sub_0047E911(void)
     g_eax = (seed >> 16) & 0x7FFFu;
     g_ecx = seed;
     g_esp += 4u;
+}
+
+/* ── Taken over from The Two Thrones' port (reT2T target_hooks.c, 2026-12-26); addresses are Warrior Within's ── */
+/* D3D's Swap (0x004920C0) lets the title run until the GPU has done the flip before the last one: it waits for the fence written behind that flip. Here a
+ * picture passes one stage more than on the Xbox (title, executor, graphics chip), and as long as the runtime reported one fence too much (fence_exact in
+ * xbox_memory_layout.c) the title had one fence more to run ahead. Swap keeps that: with the exact rule the menu fell from 60 to 56 pictures a second in the
+ * emulator (live105). Every other wait protects memory about to be written again and is exact. RESOT_SWAP_SLACK=0: Swap exact too. */
+uint32_t resot_swap_slack(void)
+{
+    static int slack = -1;
+    if (slack < 0) { const char *e = getenv("RESOT_SWAP_SLACK"), *x = getenv("RESOT_FENCE_EXACT"); slack = e ? atoi(e) * 2 : x && *x == '0' ? 0 : 2; }
+    return (uint32_t)slack;
+}
+/* reT2T, RESOT_VERTEX_WATCH=1, a test: see nv2a_direct.inc. At the entry of D3D's DrawVertices(prim, start, count): stream 0 is stride, offset, buffer. */
+static uint32_t s_sprite_draw_max;       /* corners the next draw of a triangle list may have, 0 = no limit (sprite_big, below) */
+void resot_sprite_watch(void)
+{
+    if (s_sprite_draw_max && GMEM32(g_esp) == 0x000C46CBu) {
+        if (GMEM32(g_esp + 12) > s_sprite_draw_max) GMEM32(g_esp + 12) = s_sprite_draw_max;
+        s_sprite_draw_max = 0;
+    }
+#if defined(__SWITCH__)
+    extern int g_nv2a_vertex_watch;
+    extern void nv2a_vertex_watch_title(uint32_t, uint32_t);
+    if (g_nv2a_vertex_watch < 0) { const char *e = getenv("RESOT_VERTEX_WATCH"); g_nv2a_vertex_watch = e && *e == '1'; }
+    if (g_nv2a_vertex_watch > 0 && GMEM32(0x004A3400u) == 36u && GMEM32(0x004A3408u))
+        nv2a_vertex_watch_title(GMEM32(GMEM32(0x004A3408u) + 4) + GMEM32(0x004A3404u) + 36u * GMEM32(g_esp + 8), GMEM32(g_esp + 12));
+#endif
+}
+/* reT2T: more room for fire, smoke, sparks, cloth and glow. The game writes the corners of all of them anew every picture, into three buffers of 8,000 corners it
+ * fills in turn (0x000C67A0: esi = 0x00945620, the size on the stack; it returns where to write); a full buffer sends it on to the next, and D3D's Lock then waits until the
+ * graphics chip has drawn what lies there. A fight needs 7,000 to 25,000 corners a picture, and the game may be two pictures ahead: on the console (25 Dec 2026, first
+ * run, where that wait did not work) whatever a picture draws first, fire and smoke, was written over before it was drawn and vanished, for a picture or for seconds.
+ * With a wait that works the game would stand still instead. So it gets another buffer when all are still in use, up to sixteen (4.4 MB, made once, only when needed).
+ * RESOT_SPRITE_ROOM=<buffers>: another limit; 3 = as on the Xbox. */
+#define SPRITE_RING 0x00945620u
+#define SPRITE_BYTES 0x46500u
+#define SPRITE_MAX 32
+extern void sub_000C67A0_gen(void);
+static uint32_t s_sprite_pool[SPRITE_MAX], s_sprite_pools;
+static int sprite_busy(uint32_t vb)   /* as D3D's BlockOnResource (0x00495BB0) and BlockOnTime (0x00495800) decide */
+{
+    const uint32_t dev = GMEM32(0x004A0F58u), fence = GMEM32(vb + 8), now = GMEM32(dev + 0x2C), done = GMEM32(GMEM32(dev + 0x30));
+    if (GMEM32(vb) & 0x780000u) return 1;       /* still set as a stream */
+    return fence && now - fence < now - done;
+}
+/* One effect larger than a whole buffer: the ship that blows up in the opening scene has 12,000 corners. The game writes the first 2,666 triangles (0x000C3E82), which
+ * is what a buffer holds, and then draws ALL of them (0x000C46A5): the rest is whatever lies behind the buffer, on the Xbox too. On the Xbox that was mostly the next of the
+ * three buffers; here it may be anything. Such an effect gets a buffer of its own that is large enough (made when first needed, 8 MB in all at most) and the loop's end is
+ * moved, so that all of it is written and drawn; without memory for that only what was written is drawn. RESOT_SPRITE_BIG=0 or RESOT_SPRITE_ROOM=3: as on the Xbox. */
+#define SPRITE_BIGS 16
+#define SPRITE_BIG_TOTAL 0x800000u
+static struct { uint32_t vb, bytes; } s_sprite_big[SPRITE_BIGS];
+static uint32_t s_sprite_bigs, s_sprite_big_total;
+static int sprite_is_big(uint32_t vb)
+{
+    for (uint32_t k = 0; k < s_sprite_bigs; k++) if (s_sprite_big[k].vb == vb) return 1;
+    return 0;
+}
+static uint32_t sprite_new(uint32_t bytes)      /* what D3D's CreateVertexBuffer (0x00496C10) makes: count 1 and type, address, last use */
+{
+    extern uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment);
+    const uint32_t vb = xbox_ContiguousAlloc(bytes + 0x1000u, 4096u);
+    if (vb) { GMEM32(vb) = 0x01000001u; GMEM32(vb + 4) = (vb + 0x1000u) & 0x0FFFFFFFu; GMEM32(vb + 8) = 0; }
+    return vb;
+}
+static uint32_t sprite_big(uint32_t bytes)      /* puts a buffer of at least that size into the ring's next place and returns what it holds; 0 = none */
+{
+    static int on = -1;
+    const uint32_t at = GMEM32(SPRITE_RING + 0x70), next = at >= 2u ? 0u : at + 1u, now = GMEM32(GMEM32(0x004A0F58u) + 0x2C);
+    const uint32_t cur = at < 3u ? GMEM32(SPRITE_RING + 0x5C + at * 4u) : 0;
+    uint32_t best = ~0u, age = 0, k;
+    int pass;
+    if (on < 0) { const char *e = getenv("RESOT_SPRITE_BIG"), *r = getenv("RESOT_SPRITE_ROOM"); on = !(e && *e == '0') && !(r && atoi(r) <= 3); }
+    if (!on) return 0;
+    for (pass = 0; pass < 2 && best == ~0u; pass++) {
+        for (k = 0; k < s_sprite_bigs; k++) {   /* the one drawn longest ago; first only those the graphics chip has finished with */
+            const uint32_t vb = s_sprite_big[k].vb, a = GMEM32(vb + 8) ? now - GMEM32(vb + 8) : ~0u;
+            if (vb == cur || s_sprite_big[k].bytes < bytes || (!pass && sprite_busy(vb))) continue;
+            if (best == ~0u || a > age) { best = k; age = a; }
+        }
+        if (best == ~0u && !pass && s_sprite_bigs < SPRITE_BIGS) {
+            const uint32_t room = (bytes / SPRITE_BYTES + 1u) * SPRITE_BYTES;
+            const uint32_t vb = s_sprite_big_total + room <= SPRITE_BIG_TOTAL ? sprite_new(room) : 0;
+            if (vb) {
+                best = s_sprite_bigs++; s_sprite_big[best].vb = vb; s_sprite_big[best].bytes = room; s_sprite_big_total += room;
+                fprintf(stderr, "[SPRITES] one effect of %u corners: large buffer %u, %u KB\n", bytes / 36u, s_sprite_bigs, room >> 10);
+            }
+        }
+    }
+    if (best == ~0u) return 0;
+    GMEM32(SPRITE_RING + 0x5C + next * 4u) = s_sprite_big[best].vb;
+    return s_sprite_big[best].bytes;
+}
+static void sprite_next_buffer(void)
+{
+    static int limit = -1;
+    const uint32_t at = GMEM32(SPRITE_RING + 0x70), next = at >= 2u ? 0u : at + 1u, slot = SPRITE_RING + 0x5C + next * 4u, now = GMEM32(GMEM32(0x004A0F58u) + 0x2C);
+    const uint32_t cur = at < 3u ? GMEM32(SPRITE_RING + 0x5C + at * 4u) : 0;
+    uint32_t best = 0, age = 0, k;
+    if (limit < 0) {
+        const char *e = getenv("RESOT_SPRITE_ROOM");
+        limit = e ? atoi(e) : 16;
+        if (limit > SPRITE_MAX) limit = SPRITE_MAX;
+    }
+    if (limit <= 3) return;
+    for (k = 0; k < s_sprite_pools && s_sprite_pool[k] != cur; k++) ;
+    if (k == s_sprite_pools && !sprite_is_big(cur)) s_sprite_pools = 0;    /* the first time, or the game has made its three buffers anew: start from those */
+    if (!s_sprite_pools)
+        for (k = 0; k < 3; k++) {
+            if (!GMEM32(SPRITE_RING + 0x5C + k * 4u)) { s_sprite_pools = 0; return; }
+            s_sprite_pool[s_sprite_pools++] = GMEM32(SPRITE_RING + 0x5C + k * 4u);
+        }
+    for (k = 0; k < s_sprite_pools; k++) {      /* the one drawn longest ago */
+        const uint32_t vb = s_sprite_pool[k], a = GMEM32(vb + 8) ? now - GMEM32(vb + 8) : ~0u;
+        if (vb == cur || sprite_busy(vb)) continue;
+        if (!best || a > age) { best = vb; age = a; }
+    }
+    if (!best && s_sprite_pools < (uint32_t)limit) {
+        extern uint32_t xbox_ContiguousAllocatedBytes(void);
+        const uint32_t vb = sprite_new(SPRITE_BYTES);
+        if (vb) {
+            s_sprite_pool[s_sprite_pools++] = best = vb;
+            fprintf(stderr, "[SPRITES] buffer %u of at most %d for fire, smoke and glow (%u KB of the 64 MB window in use)\n", s_sprite_pools, limit,
+                    xbox_ContiguousAllocatedBytes() >> 10);
+        } else limit = (int)s_sprite_pools;
+    }
+    if (!best)          /* all in use: the oldest one, and D3D waits for it as on the Xbox */
+        for (k = 0; k < s_sprite_pools; k++) {
+            const uint32_t vb = s_sprite_pool[k], a = now - GMEM32(vb + 8);
+            if (vb != cur && (!best || a > age)) { best = vb; age = a; }
+        }
+    if (best) GMEM32(slot) = best;
+}
+static int sprite_limit_draws(void)     /* no large buffer to be had: draw only what was written */
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_SPRITE_BIG"), *r = getenv("RESOT_SPRITE_ROOM"); on = !(e && *e == '0') && !(r && atoi(r) <= 3); }
+    return on;
+}
+static void sprite_big_report(uint32_t frame, uint32_t tris)    /* RESOT_VERTEX_WATCH=1: is the part of the list the Xbox never wrote sound? */
+{
+#if defined(__SWITCH__)
+    extern int g_nv2a_vertex_watch;
+    static uint32_t told, most;
+    uint32_t list, pos, k, hi[2] = {0, 0}, t;
+    if (tris > most) { most = tris; fprintf(stderr, "[SPRITES] largest effect so far: %u triangles, %u corners; flags %08X\n", tris, tris * 3u, GMEM32(0x005AAB50u)); }
+    if (g_nv2a_vertex_watch <= 0 || told++ >= 12) return;
+    list = GMEM32(frame + 0x1C) - 16u * (s_sprite_draw_max || !sprite_limit_draws() ? SPRITE_BYTES / 0x6Cu : tris); pos = GMEM32(frame + 0x3C);
+    for (t = 0; t < tris; t++)
+        for (k = 0; k < 3; k++) { const uint32_t i = (GMEM32((list + t * 16u + k * 2u) & ~3u) >> ((list + t * 16u + k * 2u) & 2u) * 8u) & 0xFFFFu; if (i > hi[t >= 2666u]) hi[t >= 2666u] = i; }
+    fprintf(stderr, "[SPRITES] %u triangles: highest corner number %u in the first 2666, %u behind them", tris, hi[0], hi[1]);
+    for (k = 0; k < 4; k++) {
+        const uint32_t at = list + 16u * (k == 0 ? 0 : k == 1 ? 2665u : k == 2 ? 2666u : tris - 1u), i = GMEM32(at) & 0xFFFFu;
+        float v[3]; uint32_t w[3], j;
+        for (j = 0; j < 3; j++) w[j] = GMEM32(pos + i * 12u + j * 4u);
+        memcpy(v, w, sizeof v);
+        fprintf(stderr, "; %08X %08X %08X %08X at %.2f %.2f %.2f", GMEM32(at), GMEM32(at + 4), GMEM32(at + 8), GMEM32(at + 12), v[0], v[1], v[2]);
+    }
+    fprintf(stderr, "\n");
+#else
+    (void)frame; (void)tris;
+#endif
+}
+void sub_000C67A0(void)
+{
+    const uint32_t bytes = GMEM32(g_esp + 4), from = GMEM32(g_esp), frame = g_esp + 8;      /* frame: the caller's esp */
+    const int moves = g_esi == SPRITE_RING && GMEM32(SPRITE_RING + 0x68) + bytes >= SPRITE_BYTES;
+    uint32_t room = SPRITE_BYTES;
+    s_sprite_draw_max = 0;
+    if (moves) {
+        const uint32_t big = bytes > SPRITE_BYTES ? sprite_big(bytes) : 0;
+        if (big) room = big;
+        else sprite_next_buffer();
+        if (bytes > SPRITE_BYTES && from == 0x000C3EB9u) {      /* a triangle list, 16 bytes a triangle; its end lies at the caller's esp + 0x1C */
+            if (big) GMEM32(frame + 0x1C) += bytes / 0x6Cu * 16u - 0xA6A0u;
+            else if (sprite_limit_draws()) s_sprite_draw_max = SPRITE_BYTES / 0x6Cu * 3u;
+            sprite_big_report(frame, bytes / 0x6Cu);
+        }
+    }
+    sub_000C67A0_gen();
+#if defined(__SWITCH__)
+    if (moves) {        /* RESOT_VERTEX_WATCH=1 (a test): is everything drawn that lies where the game writes now? */
+        extern int g_nv2a_vertex_watch;
+        extern void nv2a_vertex_watch_move(uint32_t, uint32_t);
+        const uint32_t at = GMEM32(SPRITE_RING + 0x70);
+        if (g_nv2a_vertex_watch > 0 && at < 3u) nv2a_vertex_watch_move(GMEM32(GMEM32(SPRITE_RING + 0x5C + at * 4u) + 4), room);
+    }
+#endif
+}
+/* D3D's wait for a fence (loop at 0x00495937) polls without a pause; mmio_rewrite.py puts this call into the loop. The
+ * title has a core of its own and goes on polling. Any other thread (the loading film's) shares core 2 with the encoder,
+ * the sound and the streaming: after some polls it sleeps until the executor has finished something, at most 1 ms.
+ * RESOT_FENCE_NAP=0 turns that off. */
+void resot_fence_nap(void)
+{
+#ifdef __SWITCH__
+    extern int resot_is_title_thread(void);
+    extern void xbox_Nv2aWaitExecutor(void);
+    static int on = -1;
+    static volatile unsigned polls;   /* of all threads together: only a rough count */
+    if (on < 0) { const char *e = getenv("RESOT_FENCE_NAP"); on = !(e && *e == '0'); }
+    if (!on || resot_is_title_thread()) return;
+    if ((++polls & 63u) == 0) xbox_Nv2aWaitExecutor();
+#endif
+}
+/* Glow settings: 0x000D1B90 (this = ecx, [esp+4] = which, [esp+8] = float) turns "which" 5 (strength, +0xE) and 4 (+0xD)
+ * into a byte with no limit, so -1 becomes 255. The fade-in of the rewind glow adds a small random flicker to
+ * a value that starts at zero: below zero one frame has the whole scene added at full strength = one white frame, very
+ * likely on the original console too. Keep both inside 0..255.
+ * RESOT_GLOW_NOCLAMP=1 leaves the values alone (they are still logged). */
+extern void sub_000D1B90_gen(void);
+void sub_000D1B90(void)
+{
+    static int raw = -1, told;
+    uint32_t which = GMEM32(g_esp + 4u);
+    if (raw < 0) { const char *e = getenv("RESOT_GLOW_NOCLAMP"); raw = e && *e == '1'; }
+    if (which == 4u || which == 5u) {
+        float v = GMEMF(g_esp + 8u);
+        if (!(v >= 0.0f && v < 256.0f)) {
+            if (told < 40) {
+                told++;
+                fprintf(stderr, "[GLOWSET] which %u value %g from %08X (was %u, mode %u)%s\n", which, (double)v, GMEM32(g_esp),
+                        GMEM8(g_ecx + (which == 5u ? 0xEu : 0xDu)), GMEM8(g_ecx + 8u), raw ? "" : ": limited");
+            }
+            if (!raw) GMEMF(g_esp + 8u) = v >= 256.0f ? 255.0f : 0.0f;
+        }
+    }
+    sub_000D1B90_gen();
+}
+
+/* ── Test aid (from reT2T): lines "!..." in the pad file (usb_gamepad.c) and Minus + L (input_switch.c) ── */
+#if defined(__SWITCH__)
+extern int guest_vmem_accessible(uint32_t va, uint32_t size);
+static struct { uint32_t va, v; } live_hold[16];
+static int live_holds;
+static int live_ok(uint32_t va)
+{
+    return !(va & 3u) && va >= 0x10000u && (va < 0x04000000u || guest_vmem_accessible(va, 4));
+}
+void ret2t_live_command(const char *line)
+{
+    char name[64] = "";
+    unsigned a = 0, n = 0, v = 0;
+    int used = 0, i;
+    if (sscanf(line, "trace %u", &a) == 1) {
+        extern volatile int g_ret2t_trace;
+        g_ret2t_trace = a > 200u ? 200 : (int)a;
+        return;
+    }
+    if (sscanf(line, "shots %u %u", &a, &n) == 2) {   /* decimal */
+        extern unsigned g_resot_dump_count, g_resot_dump_step;
+        extern volatile int g_resot_dump_request;
+        g_resot_dump_count = a < 1u ? 1u : a > 60u ? 60u : a; g_resot_dump_step = n;
+        g_resot_dump_request = 1;
+        return;
+    }
+    if (!strncmp(line, "draws", 5)) { extern volatile int g_ret2t_draws; extern volatile unsigned g_ret2t_draws_id; g_ret2t_draws_id = 0; g_ret2t_draws = 1; return; }
+    if (sscanf(line, "mark %u", &a) == 1) {   /* Minus + L (input_switch.c) */
+        extern volatile int g_ret2t_draws;
+        extern volatile unsigned g_ret2t_draws_id;
+        fprintf(stderr, "[MARK] %02u:%02u:%02u glitch report\n", a / 10000u, a / 100u % 100u, a % 100u);
+        g_ret2t_draws_id = a; g_ret2t_draws = 2;
+        return;
+    }
+    if (sscanf(line, "geo %u", &a) == 1) {   /* as "!mark", with every vertex (nv2a_hw_native.inc ng_diag_draw) */
+        extern volatile int g_ret2t_draws, g_ret2t_geo;
+        extern volatile unsigned g_ret2t_draws_id;
+        g_ret2t_geo = 1; g_ret2t_draws_id = a; g_ret2t_draws = 2;
+        return;
+    }
+    if (!strncmp(line, "skip", 4)) {   /* "!skip A B", "!skip" = nothing */
+        extern volatile uint32_t g_ret2t_skip[2];
+        a = n = 0; sscanf(line + 4, "%u %u", &a, &n);
+        g_ret2t_skip[0] = a; g_ret2t_skip[1] = n;
+        return;
+    }
+    if (sscanf(line, "dump %63[0-9A-Za-z_-]", name) == 1) {
+        char path[128];
+        uint32_t va, pages = 0;
+        FILE *f;
+        snprintf(path, sizeof path, "sdmc:/switch/reWW/logs/%s.mem", name);
+        if (!(f = fopen(path, "wb"))) { fprintf(stderr, "[LIVE] cannot write %s\n", path); return; }
+        setvbuf(f, NULL, _IOFBF, 1 << 20);
+        for (va = 0x10000u; va < 0x80000000u; va += 4096u) {
+            if (va >= 0x00A00000u && va < 0x04000000u) { va = 0x04000000u - 4096u; continue; }
+            if (va >= 0x04000000u && !guest_vmem_accessible(va, 4096u)) continue;
+            fwrite(&va, 4, 1, f); fwrite((const void *)&GMEM8(va), 1, 4096, f); pages++;
+        }
+        fclose(f);
+        fprintf(stderr, "[LIVE] %u pages written to %s\n", pages, path);
+    } else if (sscanf(line, "bytes %63[0-9A-Za-z_-] %x %x", name, &a, &n) == 3) {
+        /* !bytes NAME ADDRESS COUNT (hex): that part of the memory as a file; also what the sound and graphics chips share (0x80000000 up) */
+        extern uint32_t xbox_ContiguousAllocatedBytes(void);
+        char path[128];
+        FILE *f;
+        snprintf(path, sizeof path, "sdmc:/switch/reWW/logs/%s.bin", name);
+        if (n > 0x1000000u || !(f = fopen(path, "wb"))) { fprintf(stderr, "[LIVE] cannot write %s\n", path); return; }
+        for (v = 0; v < n; v += 4u) {
+            uint32_t at = (a & ~3u) + v, w = 0;
+            if ((at >= 0x80000000u && at - 0x80000000u < xbox_ContiguousAllocatedBytes()) || live_ok(at)) w = GMEM32(at);
+            fwrite(&w, 4, 1, f);
+        }
+        fclose(f);
+        fprintf(stderr, "[LIVE] %u bytes from %08X written to %s\n", n, a, path);
+    } else if (sscanf(line, "peek %x %u", &a, &n) >= 1) {
+        if (!n) n = 4;
+        for (; n--; a += 4u) if (live_ok(a)) {
+            uint32_t w = GMEM32(a); float x; memcpy(&x, &w, 4);
+            fprintf(stderr, "[LIVE] %08X: %08X %g\n", a, w, x);
+        }
+    } else if (sscanf(line, "poke %x%n", &a, &used) >= 1) {
+        for (line += used; sscanf(line, "%x%n", &v, &used) == 1; line += used, a += 4u)
+            if (live_ok(a)) GMEM32(a) = v;
+        fprintf(stderr, "[LIVE] poked up to %08X\n", a);
+    } else if (sscanf(line, "hold %x %x", &a, &v) == 2) {
+        for (i = 0; i < live_holds && live_hold[i].va != a; i++) {}
+        if (i < 16) { live_hold[i].va = a; live_hold[i].v = v; if (i == live_holds) live_holds = i + 1; }
+        fprintf(stderr, "[LIVE] holding %d words\n", live_holds);
+    } else if (!strncmp(line, "hold", 4)) {
+        live_holds = 0; fprintf(stderr, "[LIVE] holding nothing\n");
+    } else fprintf(stderr, "[LIVE] unknown: %s\n", line);
+    fflush(stderr);
+}
+static void live_frame(void)
+{
+    int i;
+    for (i = 0; i < live_holds; i++) if (live_ok(live_hold[i].va)) GMEM32(live_hold[i].va) = live_hold[i].v;
+}
+#endif
+
+/* ── Camera direction ──────────────────────────────────────────────────────────────────────────────────────────────────
+ * With the game's own "Rotation Normal" a push right swings the camera so the view turns LEFT (measured, 2026-12-18), which
+ * feels inverted today. Where the option lives:
+ *   settings object 0x0091F28C: Free Look +0xE, Rotation +0xF (1 = Normal, 0 = Inverted), what the menu shows;
+ *   the camera's own variable (options object +0x28, 1 = Inverted), set by event 0x7D1 or from the options word;
+ *   the options word (options object +0xBC, copy at 0x005E3120): bit 2 Free Look, bit 3 Rotation (1 = Inverted). It is what
+ *   options.cfg keeps, packed by sub_003225B0 and unpacked by sub_00321F20, sub_001F8190 and sub_0001B590.
+ * FINAL3 handed the camera the opposite option in sub_0001B3F0. The packer then stored the opposite too: after a reload the
+ * menu showed "Inverted" to a player who never touched it, a save made on an Xbox (bit 3 clear) turned the wrong way, and
+ * choosing the other option sent the value the camera already had, so nothing changed (console report 2026-12-26).
+ * Now option, variable and word keep the game's own meaning, and only the camera's question "is Rotation inverted?"
+ * (sub_001FBB00, its one reader) is answered the other way round: Normal always turns the view with the stick, whatever
+ * the save, and a change counts at once.
+ * Bit 3 of a word written before this is worth nothing (FINAL3 stored the opposite, an Xbox save means the other
+ * direction), so such a word starts as Normal. Bit 30, which the game neither uses nor clears, marks the words written
+ * since. sub_001F8190 stored the bits as 4 and 8 where the camera compares with 1, which lost an "Inverted" at a load.
+ * RESOT_CAMERA_CLASSIC=1 = the original game's direction and its own handling of the word. */
+#define CAMERA_WORD_MARK 0x40000000u
+extern void sub_0001B590_gen(void);
+extern void sub_00321F20_gen(void);
+extern void sub_003225B0_gen(void);
+extern void sub_001F8190_gen(void);
+extern void sub_001FBB00_gen(void);
+static int camera_classic(void)
+{
+    static int classic = -1;
+    if (classic < 0) { const char *e = getenv("RESOT_CAMERA_CLASSIC"); classic = e && *e == '1'; }
+    return classic;
+}
+/* the options object lies in the game's heap, above the first 64 MB (0x04000000) here */
+extern int guest_vmem_accessible(uint32_t va, uint32_t size);
+static int camera_va(uint32_t va) { return !(va & 3u) && va >= 0x10000u && (va < 0x04000000u || guest_vmem_accessible(va, 4)); }
+static uint32_t camera_word(uint32_t w, const char *from)
+{
+    if (camera_classic() || (w & CAMERA_WORD_MARK)) return w;
+    if (w & 8u) fprintf(stderr, "[CAMERA] options word %08X (%s) is from before the fix: Rotation starts as Normal\n", w, from);
+    return (w & ~8u) | CAMERA_WORD_MARK;
+}
+/* the word at the pointer the game keeps for it, just before the game unpacks it */
+static void camera_word_at(uint32_t keeper, const char *from)
+{
+    uint32_t at = GMEM32(keeper);
+    if (camera_va(at)) GMEM32(at) = camera_word(GMEM32(at), from);
+}
+static void camera_say(const char *from, uint32_t word, uint32_t look, uint32_t rot)
+{
+    uint32_t w = GMEM32(word), l = GMEM32(look), r = GMEM32(rot);
+    if (camera_va(w) && camera_va(l) && camera_va(r))
+        fprintf(stderr, "[CAMERA] %s: options word %08X -> Free Look inverted %u, Rotation inverted %u\n", from, GMEM32(w), GMEM32(l), GMEM32(r));
+}
+void sub_0001B590(void)   /* the word (eax) -> what the menu shows, 0x005E3120 and options.cfg */
+{
+    g_eax = camera_word(g_eax, "menu");
+    sub_0001B590_gen();
+}
+void sub_00321F20(void)   /* the word -> the camera's variables */
+{
+    camera_word_at(0x00880294u, "level");
+    sub_00321F20_gen();
+    camera_say("level", 0x00880294u, 0x0088027Cu, 0x00880284u);
+}
+void sub_001F8190(void)   /* the same at a load */
+{
+    uint32_t look, rot;
+    camera_word_at(0x00880208u, "load");
+    sub_001F8190_gen();
+    camera_say("load", 0x00880208u, 0x00956794u, 0x00956790u);
+    if (camera_classic()) return;
+    look = GMEM32(0x00956794u); rot = GMEM32(0x00956790u);
+    if (camera_va(look)) GMEM32(look) = GMEM32(look) != 0;
+    if (camera_va(rot)) GMEM32(rot) = GMEM32(rot) != 0;
+}
+void sub_003225B0(void)   /* the camera's variables -> the word */
+{
+    uint32_t at;
+    sub_003225B0_gen();
+    at = GMEM32(0x00880294u);
+    if (!camera_classic() && camera_va(at)) GMEM32(at) |= CAMERA_WORD_MARK;
+}
+void sub_001FBB00(void)   /* the camera asks: *[esp + 4] = Rotation is Inverted */
+{
+    static uint32_t told = 2;
+    uint32_t out = GMEM32(g_esp + 4u), var, inverted;
+    sub_001FBB00_gen();
+    var = GMEM32(0x0095677Cu);
+    if (camera_classic() || !camera_va(var) || !camera_va(var + 0x94u)) return;
+    if (!(GMEM32(var + 0x94u) & CAMERA_WORD_MARK)) {   /* a level state from before the fix that never went through the word */
+        GMEM32(var + 0x94u) = camera_word(GMEM32(var + 0x94u), "camera");
+        GMEM32(var) = 0;
+    }
+    inverted = GMEM32(var) != 0;
+    if (inverted != told) {
+        told = inverted;
+        fprintf(stderr, "[CAMERA] Rotation is %s: a push right turns the view %s\n", inverted ? "Inverted" : "Normal", inverted ? "left" : "right");
+    }
+    GMEM32(out) = !inverted;
+}
+
+/* ── Load Game: a save's eighth place played the ending film ───────────────────────────────────────────────────────────
+ * sub_00015B90 (a save chosen in Load Game) first asks whether the save is one of the two endings: the number of its place
+ * in the story, low six bits 0x34 / 0x35 = film 4 / 5 instead of a level. The slots are 0x214 bytes each from 0x005B5B28:
+ * +0 = index of the save's place in the table [0x005E314C] (the number is at entry + 0x94), +4 = the first number of the file
+ * name. The game's own code looks up the SECOND one in the table, so the save files whose first number happens to point at an
+ * ending's entry (07_xxxx.sav, see PROGRESS 2026-12-26) play the film and go back to the menu: they cannot be loaded.
+ * The entry that is looked at by mistake hides its ending bits while the game decides; the save's own entry is not touched.
+ * RESOT_SAVE_FILM=1 = the game's own way. */
+extern void sub_00015B90_gen(void);
+void sub_00015B90(void)
+{
+    static int original = -1;
+    uint32_t menu = GMEM32(0x0091EB2Cu), table = GMEM32(0x005E314Cu), slot, own, asked, kind, number = 0, hidden = 0;
+    if (original < 0) { const char *e = getenv("RESOT_SAVE_FILM"); original = e && *e == '1'; }
+    if (!original && camera_va(menu) && camera_va(table) && camera_va(menu + 0x3Cu) && GMEM32(menu + 0x3Cu) < 53u) {
+        slot = 0x005B5B28u + GMEM32(menu + 0x3Cu) * 0x214u;
+        if (GMEM32(slot) < 4096u && GMEM32(slot + 4u) < 4096u && camera_va(table + 4u * GMEM32(slot)) && camera_va(table + 4u * GMEM32(slot + 4u))) {
+            own = GMEM32(table + 4u * GMEM32(slot)); asked = GMEM32(table + 4u * GMEM32(slot + 4u));
+            if (own != asked && camera_va(own + 0x94u) && camera_va(asked + 0x94u)) {
+                number = GMEM32(asked + 0x94u); kind = number & 0x3Fu;
+                if ((kind == 0x34u || kind == 0x35u) && (GMEM32(own + 0x94u) & 0x3Fu) != kind) {
+                    fprintf(stderr, "[SAVES] slot %u is place %u, not the ending %u at entry %u: loading it\n", GMEM32(slot + 4u),
+                            GMEM32(own + 0x94u), number, GMEM32(slot + 4u));
+                    hidden = asked; GMEM32(hidden + 0x94u) = number | 0x3Fu;
+                }
+            }
+        }
+    }
+    sub_00015B90_gen();
+    if (hidden) GMEM32(hidden + 0x94u) = number;
+}
+
+/* ── RESOT_TEST_CLOCK=<us a picture>,<unevenness in us>, a test ──
+ * The frame clock 0x000DA5F0 reads the time (0x00028DE0) at 0x000DA60F; prefetch_rules.txt hands what it read through here. Pictures then follow each other for
+ * the game as on the console at that rate, however slow this machine is. The unevenness moves each picture's moment, it does not add up. */
+uint64_t resot_test_clock(uint64_t now)
+{
+    static int64_t test = -1, wide, base, n;
+    static uint32_t seed = 1;
+    int64_t off;
+    if (test < 0) { const char *e = getenv("RESOT_TEST_CLOCK"), *c = e ? strchr(e, ',') : NULL; test = e ? atoi(e) : 0; wide = c ? atoi(c + 1) : 0; base = (int64_t)now; }
+    if (test <= 0) return now;
+    seed = seed * 1103515245u + 12345u;
+    off = wide ? (int64_t)((seed >> 16) % (uint32_t)(2 * wide + 1)) : 0;
+    return (uint64_t)(base + n++ * test + off);
 }

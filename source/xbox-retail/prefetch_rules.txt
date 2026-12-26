@@ -61,3 +61,39 @@ sub_000585F0 loc_00058640 uint32_t pf_c = PK(PK(ebx + 0x14u) + 8u); PF(pf_c + 0x
 # +0x10 = the skeleton's array of 8-byte entries (one per object, stays in the cache); node = [entry], d = [node+0x14],
 # x = [d+8] (+4 parent, matrix from +0x10): node 3 tracks ahead, d 2, x 1.
 sub_000EB760 loc_000EB800 uint32_t pf_t = PK(ebx) + esi * 20u, pf_o = PK(pf_t + 20u), pf_a, pf_d; PF(PK(pf_t + 64u) + (PK(ebp + esi * 12u + 44u) & 0xFFFFu) * 8u); if (!pf_o) pf_o = PK(0x91F130u); pf_a = PK(PK(PK(PK(PK(pf_o + 0x14u)) + 8u)) + 0x10u); PF(PK(pf_a + (PK(pf_t + 76u) & 0xFFFFu) * 8u) + 0x14u); PF(PK(PK(pf_a + (PK(pf_t + 56u) & 0xFFFFu) * 8u) + 0x14u) + 8u); pf_d = PK(PK(PK(pf_a + (PK(pf_t + 36u) & 0xFFFFu) * 8u) + 0x14u) + 8u); PF(pf_d); PF(pf_d + 0x40u);
+
+# ── From The Two Thrones' port (2026-12-26; the same code at other addresses, checked by devdata/tools/ww_nmath) ──
+# sub_000C3A70 (meshes the game deforms itself: soldiers, cloth): not a look-ahead. The two triangle loops with texture
+# coordinates in one go (native_math.c, resot_mesh_tris): same vertex buffer, registers as the last pass leaves them.
+sub_000C3A70 loc_000C3ECB uint32_t m_f = MEM32(MEM32(0x91F1B8) + 0x74u), m_e = MEM32(esp + 0x1Cu); if (MEM32(esp + 0x40u) && !(m_f & 0x2000u) && edi < m_e) { MEM32(esp + 0x30u) = m_f; uint32_t m_n = resot_mesh_tris(esp, eax, ebx, edi, ebp, (m_f & 2u) ? 0u : 6u); edi += m_n * 16u; eax += m_n * 0x6Cu; ecx = m_e; edx = MEM16(edi - 16u + ((m_f & 2u) ? 4u : 10u)); goto loc_000C468D; }
+# The same routine when it records an effect for later ([esp+0x44] = 1): it asks for memory for ALL triangles but writes 2,666 at most and the
+# rest stays whatever the memory held. Here all of them are written (drawn at once: sub_000C67A0 in target_hooks.c does the same).
+sub_000C3A70 loc_000C3E9F if (eax > 0xA6Au && MEM8(esp + 0x44u)) esi = edi + (eax << 4);
+
+# sub_000A6400 (is an object outside the view) with sub_000A5630 (its box against five planes): native_math.c.
+sub_000A6400 loc_000A6447 eax = ecx = resot_box_outside(esi, edi); POP32(esp, ebx); POP32(esp, edi); POP32(esp, esi); esp += 0x38u; RL_OUTR(); return;
+
+# sub_0039D910 (particles): scale the two edges, turn them, write the four corners, each in one go.
+sub_0039D910 loc_0039DFE0 rl_pt_scale(esp + 0x30u, MEM32(esp + 0x98u), L_xmm3[0]); rl_pt_scale(esp + 0x24u, MEM32(esp + 0x9Cu), L_xmm4[0]); goto loc_0039E174;
+sub_0039D910 loc_0039E2D3 rl_pt_turn(esp + 0x30u, esp + 0x24u, L_xmm3[0], L_xmm2[0]); goto loc_0039E47A;
+sub_0039D910 loc_0039E8A8 uint32_t q_o = MEM32(esp + 0x3Cu); rl_pt_quad(q_o, edi - 16u, esp + 0x30u, esp + 0x24u); MEM32(esp + 0x3Cu) = q_o + 48u; eax = MEM32(esp + 0x70u) + 0x30u; ebx = MEM32(esp + 0x68u) + 0x10u; edx = MEM32(esp + 0x90u) + 0x14u; ecx = MEM32(esp + 0xA4u); edi += 0x30u; MEM32(esp + 0x70u) = eax; MEM32(esp + 0x68u) = ebx; MEM32(esp + 0x90u) = edx; if (eax < ecx) goto loc_0039DCA0; goto loc_0039EA5E;
+
+# Look-aheads found in The Two Thrones' memory recording; the loops are the same here. NOT measured for this game.
+# sub_0003B780 (every object's clock): ecx walks an array of pointers; o = [ecx] (+0..0xC, +0x40..0x50), t = [o+0x44], [t].
+sub_0003B780 loc_0003B893 uint32_t pf_o = PK(ecx + 32u); PF(pf_o); PF(pf_o + 0x44u); PF(PK(PK(ecx + 16u) + 0x44u)); PF(PK(PK(PK(ecx + 8u) + 0x44u)));
+# sub_000572C0: eax walks 8-byte entries; o = [eax], bit 18 of [o+4] = looked at, then [[o+0x18]+0x10]+8.
+sub_000572C0 loc_000573E1 uint32_t pf_o = PK(eax + 128u); PF(pf_o); pf_o = PK(eax + 64u); if (PK(pf_o + 4u) & 0x40000u) PF(PK(pf_o + 0x18u) + 0x10u); pf_o = PK(eax + 32u); if (PK(pf_o + 4u) & 0x40000u) PF(PK(PK(pf_o + 0x18u) + 0x10u) + 8u);
+# sub_003AD810: edx counts down through the pointers at [[esi+0x2C]+4]; o = the pointer before place edx (+0x60 how many, +0x64 where).
+sub_003AD810 loc_003AD8C0 uint32_t pf_t = PK(PK(esi + 0x2Cu) + 4u) + edx * 4u; PF(PK(pf_t - 20u) + 0x60u); PF(PK(PK(pf_t - 12u) + 0x64u));
+sub_003AC9B0 loc_003ACA32 PF(edi + 72u); PF(edi + 136u);
+sub_003ACF70 loc_003ACFB0 PF(eax + 64u);
+sub_003A7900 loc_003A7943 PF(eax + 64u); PF(eax + 128u); PF(eax + 192u);
+sub_0039F5F0 loc_0039FC45 PF(ebp + 100u);
+sub_000AEE60 loc_000AEEF3 PF(edi + 132u); PF(edi + 388u);
+
+# sub_0039F5F0 (moves an effect's particles): fire that shakes at 60 pictures a second, see native_math.c "Fire that shakes". The steps of 1/60 s
+# of this picture, and when the next small picture of the sheet is due.
+sub_0039F5F0 loc_0039FA31 MEM32(esp + 0x68u) = resot_fire_steps(ecx + 0xD4u, esp + 0x140u, esp + 0x58u); eax = MEM32(esp + 0x80u); if (!eax) goto loc_003A0D32; goto loc_0039FA90;
+sub_0039F5F0 loc_0039FAAC uint32_t f_b = resot_fire_book(ebp, ebx, MEM32(esp + 0x134u)); if (f_b == 1u) goto loc_0039FABB; if (f_b) goto loc_0039FC09;
+# sub_000DA5F0 (the frame clock): RESOT_TEST_CLOCK, a test (target_hooks.c).
+sub_000DA5F0 loc_000DA614 uint64_t tc_t = resot_test_clock((uint64_t)edx << 32 | eax); eax = (uint32_t)tc_t; edx = (uint32_t)(tc_t >> 32);

@@ -271,7 +271,7 @@ static DWORD waitlog_wait(HANDLE h, DWORD ms, BOOL alertable)
         /* first guest return addresses above the stack pointer (approximate) */
         for (k = 0; k < 64 && n < 3; k++) {
             uint32_t w = *(volatile uint32_t *)((uintptr_t)(g_esp + k * 4) + g_xbox_mem_offset);
-            if (w >= 0x00011000u && w < 0x00420000u) { if (n == 0) ret1 = w; else if (n == 1) ret2 = w; else ret3 = w; n++; }
+            if (w >= 0x00011000u && w < 0x004E4000u) { if (n == 0) ret1 = w; else if (n == 1) ret2 = w; else ret3 = w; n++; }
         }
         logged++;
         fprintf(stderr, "[WAITLOG] title waited %.1f ms on %s %p (result %lu), last released by thread %lu; "

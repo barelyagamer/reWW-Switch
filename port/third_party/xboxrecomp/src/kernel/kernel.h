@@ -971,6 +971,7 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define AV_STANDARD_NTSC_J      0x02
 #define AV_STANDARD_PAL_I       0x03
 #define AV_STANDARD_SHIFT       8
+#define AV_SCREEN_WIDE          0x00010000   /* reT2T: a 16:9 TV */
 #define AV_REFRESH_60Hz         0x00400000
 #define AV_REFRESH_50Hz         0x00800000
 

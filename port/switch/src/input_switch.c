@@ -14,6 +14,7 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,7 +76,7 @@ volatile int g_resot_kick_low;
  * (xbox_memory_layout.c, kick_step). The character-light flicker was first
  * seen with run 18; the FPS panel shows "step:on/off". */
 volatile int g_resot_step_off;
-/* Minus + L: save the next 8 presented frames as shots/burst-<n>-<k>.bmp. */
+/* Minus + L: a glitch report, see mark_report; "!shots" asks for pictures only. */
 volatile int g_resot_dump_request;
 volatile unsigned g_resot_dump_presses;   /* reWW: nv2a_hw_native.inc GLOWEV prints around each press */
 /* Translated vertex program variant: 1 precise (default), 0 plain, 2 no fog,
@@ -148,6 +149,7 @@ static u64 menu_script(void)
             char name[8] = {0};
             if (sscanf(e, "%u:%7[a-z]", &secs, name) == 2) {
                 u64 b = !strcmp(name, "menu") ? (HidNpadButton_Plus | HidNpadButton_Minus)
+                      : !strcmp(name, "mark") ? (HidNpadButton_Minus | HidNpadButton_L)
                       : !strcmp(name, "up") ? HidNpadButton_Up : !strcmp(name, "down") ? HidNpadButton_Down
                       : !strcmp(name, "left") ? HidNpadButton_Left : !strcmp(name, "right") ? HidNpadButton_Right
                       : !strcmp(name, "a") ? HidNpadButton_A : !strcmp(name, "b") ? HidNpadButton_B
@@ -163,13 +165,37 @@ static u64 menu_script(void)
     return 0;
 }
 
+/* Minus + L: a report of what is on the screen now, for a fault seen on the console: six pictures in a row (shots/burst-<HHMMSS>-<n>.bmp), the list of
+ * everything drawn in two frames (logs/draws-<HHMMSS>-<n>.txt and .bin) and the place in the log. The picture stands still for a moment while it writes. */
+static void mark_report(void)
+{
+    extern unsigned g_resot_dump_count, g_resot_dump_step, g_resot_dump_id;
+    extern void ret2t_live_command(const char *line);
+    extern void resot_nx_note(const char *text, unsigned after_ms, unsigned for_ms);
+    static u64 last;
+    time_t now = time(NULL);
+    struct tm tm;
+    char line[32];
+    unsigned id;
+    if (last && now_ms() - last < 3000) return;
+    last = now_ms();
+    localtime_r(&now, &tm);
+    id = (unsigned)(tm.tm_hour * 10000 + tm.tm_min * 100 + tm.tm_sec);
+    snprintf(line, sizeof line, "mark %u", id ? id : 1u);
+    ret2t_live_command(line);          /* target_hooks.c: the place, and the lists */
+    g_resot_dump_id = id ? id : 1u; g_resot_dump_count = 6; g_resot_dump_step = 1;
+    g_resot_dump_request = 1;          /* sdl_gpu_deko3d.cpp */
+    g_resot_dump_presses++;
+    resot_nx_note("Glitch report saved", 700, 2500);   /* after the pictures */
+}
+
 static void menu_poll(PadState *p)
 {
     static int sb_state;          /* 0 idle, 1 held back, 2 passed, 3 swallowed */
     static int wait_release;
     static u64 sb_since;
     static WORD sb_pending;
-    const u64 SB = HidNpadButton_Plus | HidNpadButton_Minus;
+    const u64 SB = HidNpadButton_Plus | HidNpadButton_Minus, MARK = HidNpadButton_Minus | HidNpadButton_L;
     const u64 REAL = HidNpadButton_A | HidNpadButton_B | HidNpadButton_X | HidNpadButton_Y |
         HidNpadButton_StickL | HidNpadButton_StickR | HidNpadButton_L | HidNpadButton_R |
         HidNpadButton_ZL | HidNpadButton_ZR | HidNpadButton_Plus | HidNpadButton_Minus |
@@ -177,9 +203,13 @@ static void menu_poll(PadState *p)
     int connected = padIsConnected(p);
     u64 held = connected ? padGetButtons(p) : 0, down = connected ? padGetButtonsDown(p) : 0;
     u64 scripted = menu_script(), t = now_ms();
-    if (scripted) { down |= scripted; held |= scripted & SB; }
+    if (scripted) { down |= scripted; held |= scripted & (SB | HidNpadButton_L); }
     if ((held & SB) == SB && (down & SB)) {
         resot_nx_menu_toggle();
+        sb_state = 3;
+        wait_release = 1;
+    } else if ((held & MARK) == MARK && (down & MARK) && !resot_nx_menu_is_open()) {
+        mark_report();
         sb_state = 3;
         wait_release = 1;
     } else if (resot_nx_menu_is_open()) {
@@ -208,7 +238,7 @@ static void menu_poll(PadState *p)
     s_block_all = resot_nx_menu_is_open() || wait_release;
 }
 
-/* RESOT_DEV_KEYS=1: the port's development combos (Minus + L/ZL/ZR/right
+/* RESOT_DEV_KEYS=1: the port's development combos (Minus + ZL/ZR/right
  * stick), off for players. */
 static int dev_keys(void)
 {
@@ -235,11 +265,6 @@ void resot_nx_input_poll(void)
         if (dev_keys() && padIsConnected(&s_pads[i]) && (padGetButtons(&s_pads[i]) & HidNpadButton_Minus)) {
             u64 down = padGetButtonsDown(&s_pads[i]);
             if (down & HidNpadButton_StickR) toggle = 1;
-            if (down & HidNpadButton_L) {
-                g_resot_dump_request = 1;   /* sdl_gpu_deko3d.cpp: 8 frames to shots/ */
-                g_resot_dump_presses++;
-                fprintf(stderr, "[AB] frame capture requested (Minus + L)\n");
-            }
             if (down & HidNpadButton_ZR) {
                 g_resot_step_off = !g_resot_step_off;
                 fprintf(stderr, "[AB] KickOffs completed %s\n",

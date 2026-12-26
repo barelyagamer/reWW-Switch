@@ -3,22 +3,23 @@
 #define NV_DIRECT_BUCKETS 8192
 
 typedef struct NvDirectRecord {
+    /* reT2T: one cache line that the title alone reads and writes; records start on a line. */
     struct NvDirectRecord *next;   /* bucket, or the dead list */
     uint32_t va, slot;
-    uint64_t hash;                 /* reWW: of indices (direct_list_hash); on the
-                                    * line the lookup reads (va, draw.prim/count),
-                                    * not ~650 bytes on (a miss a draw) */
+    uint64_t hash;                 /* reWW: of indices (direct_list_hash) */
     uint16_t win[8];               /* reWW: direct_list_win of the indices, eight places */
     uint32_t full_flip;            /* reWW: title flip of the last full hash */
-    NvDirectDraw draw;
+    uint32_t prim, count;          /* as draw's, which lie on the executor's line */
+    int dead;                      /* left the buckets (changed, or dropped with the tables) */
+    volatile uint32_t sent;        /* tokens sent (title); run: tokens executed. Equal: none on its way (direct_reap). They were one
+                                    * counter, changed by both threads at every draw, which moved the line from core to core twice. */
+    uint32_t used;                 /* title flip of the last draw (direct_age) */
+    /* reT2T: and the executor's, what a hit reads first (nv2a_direct.h) */
     uint16_t *indices;
-    volatile long pending;
-    /* reWW (draw-order predictor): the draw that came right after this one last
-     * time (its slot, index list and count), and whether this record left the
-     * buckets (changed, or dropped with the tables). */
-    uint32_t pred_slot, pred_va, pred_count;
-    int dead;
+    volatile uint32_t run;
+    NvDirectDraw draw;
 } NvDirectRecord;
+_Static_assert(offsetof(NvDirectRecord, indices) == 64 || sizeof(long) != 8, "the title's line and the executor's");
 
 /* reWW: each indexed draw compared the title's whole index list (~1 KB) with the
  * record's copy, on the title thread (console run 4: memcmp 355 samples under
@@ -146,6 +147,66 @@ extern int resot_is_title_thread(void);
 static inline NvUpHead *up_slot(uint32_t token)
 {
     return (NvUpHead *)(token & NV_WARM_TOKEN ? (void *)&s_warm[token & (NV_WARM_SLOTS - 1)] : (void *)&s_direct_up[token]);
+}
+/* reT2T: The Two Thrones sends some 5500 slots a frame, and the title is up to two frames ahead whenever the executor is the slower
+ * one: the 2048 warm slots were all in use for 70 % of the calls, which then took the old pool (18 MB used in turn: a miss to DRAM on
+ * both sides, and an exclusive store). Now the title's slots lie one behind the other in a lane of 4 MB: a head of four words (the
+ * token, words, primitive, size of the whole record), then the words. The title alone writes it and its head, the executor alone moves
+ * the tail, past each record it has run; both walk through memory in order, which the processor's own prefetcher follows. The token is
+ * the record's place counted in fours since the start, so words of an earlier round never match. Two records can be run in the other
+ * order (a slot taken, then the collected vertices sent before its token is): the title keeps NV_LANE_MARGIN clear of the tail.
+ * Full, too long, or another thread: the slots above. RESOT_LANE=0: only those. */
+#define NV_LANE_WORDS (1u << 20)         /* a power of two: 4 MB = some five frames of the busiest scenes */
+#define NV_LANE_MARGIN 16384u
+#define NV_LANE_MAX 4096u
+#define NV_LANE_TOKEN 0xC0000000u
+#define IS_LANE(t) ((t) >= NV_LANE_TOKEN)
+static uint32_t s_lane[NV_LANE_WORDS] __attribute__((aligned(64)));
+static struct { uint32_t head, tail_seen; int on; uint64_t takes, busy; } __attribute__((aligned(64))) s_lane_title = { 0, 0, -1, 0, 0 };
+static struct { uint32_t at; } __attribute__((aligned(64))) s_lane_x;  /* the tail: executor writes, title reads when it needs room */
+#define s_lane_tail s_lane_x.at
+static inline uint32_t *lane_at(uint32_t token) { return s_lane + ((token << 2) & (NV_LANE_WORDS - 1)); }
+static inline uint32_t *up_data(uint32_t token) { return IS_LANE(token) ? lane_at(token) + 4 : up_slot(token)->data; }
+static inline uint32_t up_words(uint32_t token) { return IS_LANE(token) ? lane_at(token)[1] : up_slot(token)->words; }
+static inline uint32_t up_prim(uint32_t token) { return IS_LANE(token) ? lane_at(token)[2] : up_slot(token)->prim; }
+static inline uint32_t *lane_take(uint32_t prim, uint32_t words, uint32_t *token)      /* title */
+{
+    const uint32_t need = 4 + ((words + 3u) & ~3u);
+    uint32_t head = s_lane_title.head, pos = head & (NV_LANE_WORDS - 1), *r, t;
+    if (pos + need > NV_LANE_WORDS) { head += NV_LANE_WORDS - pos; pos = 0; }
+    if (__builtin_expect(head + need - s_lane_title.tail_seen > NV_LANE_WORDS - NV_LANE_MARGIN, 0)) {
+        /* acquire: the executor has read the records it left behind */
+        s_lane_title.tail_seen = __atomic_load_n(&s_lane_tail, __ATOMIC_ACQUIRE);
+        if (head + need - s_lane_title.tail_seen > NV_LANE_WORDS - NV_LANE_MARGIN) { s_lane_title.busy++; return NULL; }
+    }
+    r = s_lane + pos;
+    __builtin_prefetch(r + need + 16, 1);
+    t = NV_LANE_TOKEN | (head >> 2);
+    r[0] = t; r[1] = words; r[2] = prim; r[3] = need;
+    s_lane_title.head = head + need;
+    s_lane_title.takes++;
+    *token = t;
+    return r + 4;
+}
+/* 25 Dec: the lane is 4 MB used in turn, so always cold, and a quarter of the executor's waits were for its lines: two requests a
+ * record, 192 and 256 bytes ahead, left out most of the long ones (constants). Now its lines are asked for one after the other, each
+ * once, up to 1 KB past the record being run, and less near the end of what the title has sent (it is writing the lines after that). */
+static uint32_t s_lane_front;            /* executor: the first word not asked for yet, counted as token << 2 */
+static uint32_t s_ring_left;             /* executor: words left in this piece of the ring (nv2a_pb_exec_pairs) */
+static inline void lane_ask(uint32_t token)
+{
+    const uint32_t at = token << 2, upto = at + (s_ring_left < 64u ? 16u + s_ring_left * 4u : 256u);
+    uint32_t f = s_lane_front, n = 12;
+    if (at - f + 1024u > 2048u) f = at & ~15u;   /* first one, or a jump over the lane's end */
+    for (; (int32_t)(upto - f) > 0 && n; f += 16, n--) __builtin_prefetch(s_lane + (f & (NV_LANE_WORDS - 1)));
+    s_lane_front = f;
+}
+/* The record is there, and not one that was run a round of the ring ago. */
+static inline int lane_ready(uint32_t token)                         /* executor */
+{
+    const uint32_t *r = lane_at(token);
+    lane_ask(token);
+    return r[0] == token && (int32_t)(s_lane_tail - (token << 2)) <= (int32_t)NV_LANE_MARGIN;
 }
 
 /* reWW: the longer slots from one arena instead of malloc/free. The title
@@ -299,7 +360,9 @@ extern uint32_t nv2a_pb_settle_word(uint32_t va, uint32_t w, const char *what);
 static int direct_slot_ready(uint32_t *token)
 {
     uint32_t va = g_pb_param_va, now;
-    if (*token & NV_WARM_TOKEN) {        /* reWW: the title thread's small ring, taken and run in order */
+    if (IS_LANE(*token)) {
+        if (__builtin_expect(lane_ready(*token), 1)) return 1;
+    } else if (*token & NV_WARM_TOKEN) {        /* reWW: the title thread's small ring, taken and run in order */
         uint32_t k = *token & (NV_WARM_SLOTS - 1);
         __builtin_prefetch(&s_warm[(k + 1) & (NV_WARM_SLOTS - 1)]);
         __builtin_prefetch(&s_warm[(k + 2) & (NV_WARM_SLOTS - 1)]);
@@ -322,7 +385,9 @@ static int direct_slot_ready(uint32_t *token)
     now = nv2a_pb_settle_word(va, *token, "token");
     if (now == *token) return 0;
     MemoryBarrier();
-    if (now & NV_WARM_TOKEN) {
+    if (IS_LANE(now)) {
+        if (!lane_ready(now)) return 0;
+    } else if (now & NV_WARM_TOKEN) {
         if (s_warm[now & (NV_WARM_SLOTS - 1)].token != now || !s_warm[now & (NV_WARM_SLOTS - 1)].data) return 0;
     } else if (now >= NV_DIRECT_UP_SLOTS || !s_direct_up[now].data) return 0;
     *token = now;
@@ -428,8 +493,9 @@ static inline uint16_t direct_list_win(const uint8_t *p, uint32_t n, uint32_t k)
 }
 static inline uint32_t direct_list_win_mid(uint32_t flips, uint32_t slot) { return 1 + (flips + slot) % 6; }
 
-/* reWW: RESOT_DRAW_PREDICT=0 turns the draw-order predictor off. */
-static uint32_t s_direct_last_slot = ~0u;
+/* reWW: RESOT_DRAW_PREDICT=0 turns the draw-order predictor off. reT2T: by the last frame's order (Order, nv2a_pb_exec.c). */
+static Order s_order_t;                  /* title: the frame's index lists by slot */
+static uint32_t s_order_t_asked;         /* the place in the last frame up to which records were asked for */
 static uint64_t s_direct_pred_hits;
 static int direct_pred_on(void)
 {
@@ -449,28 +515,27 @@ uint32_t nv2a_direct_prepare(uint32_t prim, uint32_t count, uint32_t indices_va)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     const uint16_t *guest = (const uint16_t *)(mem + indices_va);
-    NvDirectRecord *r, **p, *last;
-    uint32_t token;
+    NvDirectRecord *r, **p;
+    uint32_t token, guess;
     if (!nv2a_direct_mode()) return 0;
     if (!count || count > NV_MAX_INDICES) { s_direct_long++; return 0; }
     EnterCriticalSection(&s_direct_lock);
-    /* reWW (draw-order predictor, after Chansey's renut memory predictor): a frame
-     * draws in nearly the same order as the last one. The previous draw's record
-     * names the record that followed it last time; if its key matches, it is the
-     * record the bucket walk would find (live records are unique by key), and its
-     * line was prefetched at the previous draw -- no bucket and chain misses. */
+    /* reWW (draw-order predictor, after Chansey's renut memory predictor): a frame draws in nearly the same order as the last one. If
+     * the key of the record that is next in that order matches, it is the record the bucket walk would find (live records are unique
+     * by key), and its line was asked for two draws ago -- no bucket and chain misses. */
     r = NULL; p = NULL;
-    last = s_direct_last_slot < NV_DIRECT_SLOTS ? s_direct_slot[s_direct_last_slot] : NULL;
-    if (last && last->pred_count == count && last->pred_va == indices_va && direct_pred_on()) {
-        NvDirectRecord *q = s_direct_slot[last->pred_slot];
-        if (q && !q->dead && q->va == indices_va && q->draw.count == count && q->draw.prim == prim) {
+    order_frame(&s_order_t, (uint32_t)s_direct_flips_issued);
+    guess = order_next(&s_order_t, 0);
+    if (guess < NV_DIRECT_SLOTS && direct_pred_on()) {
+        NvDirectRecord *q = s_direct_slot[guess];
+        if (q && q->va == indices_va && q->count == count && q->prim == prim && !q->dead) {
             r = q;
             s_direct_pred_hits++;
         }
     }
     if (!r) {
         p = &s_direct_bucket[((indices_va >> 1) ^ (count * 2654435761u)) % NV_DIRECT_BUCKETS];
-        while (*p && ((*p)->va != indices_va || (*p)->draw.count != count || (*p)->draw.prim != prim)) p = &(*p)->next;
+        while (*p && ((*p)->va != indices_va || (*p)->count != count || (*p)->prim != prim)) p = &(*p)->next;
         r = *p;
     }
     if (r && direct_list_hash_on() && direct_list_probe_on() && count * 2 > 512) {
@@ -507,7 +572,7 @@ changed:
     if (!r) {
         uint32_t lo = 65535, hi = 0;
         if (!s_direct_free_count) {
-            /* Slots return when the executor reaps, at its next flip. */
+            /* Slots return when the executor reaps, at its next flip. (reT2T: direct_age keeps it from getting here.) */
             direct_drop_all();
             s_direct_full++;
             LeaveCriticalSection(&s_direct_lock);
@@ -526,7 +591,7 @@ changed:
             if (r->indices[i] > hi) hi = r->indices[i];
         }
         r->va = indices_va;
-        r->draw.prim = prim; r->draw.count = count;
+        r->draw.prim = r->prim = prim; r->draw.count = r->count = count;
         r->draw.lo = (uint16_t)lo; r->draw.hi = (uint16_t)hi;
         r->slot = s_direct_free[--s_direct_free_count];
         s_direct_slot[r->slot] = r;
@@ -534,29 +599,28 @@ changed:
         s_direct_bucket[((indices_va >> 1) ^ (count * 2654435761u)) % NV_DIRECT_BUCKETS] = r;
         s_direct_records++;
     }
-    /* reWW: learn the order, and ask for the next draw's record and index windows. */
-    if (last && !last->dead) {
-        last->pred_slot = r->slot; last->pred_va = indices_va; last->pred_count = count;
-    }
-    s_direct_last_slot = r->slot;
-    if (r->pred_count && direct_pred_on()) {
-        NvDirectRecord *q = s_direct_slot[r->pred_slot];
-        uint32_t n = r->pred_count * 2;
-        /* reWW (console run 13): the hit test also reads q->dead (with pending and
-         * the pred_* fields) ~680 bytes in, past the NvDirectDraw: a second line,
-         * which missed at every draw (18% of this function's samples). */
-        if (q) { __builtin_prefetch(q); __builtin_prefetch(&q->dead); }
-        if (n > 512 && r->pred_va + (uint64_t)n <= 0x04000000u) {
-            const uint8_t *g = mem + r->pred_va;
-            __builtin_prefetch(g);
-            __builtin_prefetch(g + direct_list_win_at(n, 7));
-            __builtin_prefetch(g + direct_list_win_at(n, direct_list_win_mid((uint32_t)s_direct_flips_issued, r->pred_slot)));
+    /* reWW: learn the order. reT2T: and ask for the record two draws ahead, and for what is read of the next draw's list. */
+    order_use(&s_order_t, r->slot);
+    if (direct_pred_on()) {
+        const uint32_t at = s_order_t.at, a = order_next(&s_order_t, 0), b = order_next(&s_order_t, 1);
+        const NvDirectRecord *q = a < NV_DIRECT_SLOTS ? s_direct_slot[a] : NULL, *q2 = b < NV_DIRECT_SLOTS ? s_direct_slot[b] : NULL;
+        if (q && s_order_t_asked <= at) __builtin_prefetch(q, 1);       /* the order jumped: only its record */
+        else if (q) {
+            const uint32_t n = q->count * 2;
+            const uint8_t *g = mem + q->va;
+            if (n > 512) {
+                const uint8_t *last = g + n - 32, *mid = g + direct_list_win_at(n, direct_list_win_mid((uint32_t)s_direct_flips_issued, q->slot));
+                __builtin_prefetch(g); __builtin_prefetch(g + 31);
+                __builtin_prefetch(last); __builtin_prefetch(last + 31);
+                __builtin_prefetch(mid); __builtin_prefetch(mid + 31);
+            } else      /* a short list is read whole, and most are short: at most eight lines, nine where it lies across */
+                for (const uint8_t *l = (const uint8_t *)((uintptr_t)g & ~(uintptr_t)63); l < g + n; l += 64) __builtin_prefetch(l);
         }
+        if (q2) __builtin_prefetch(q2, 1);
+        s_order_t_asked = at + 2;
     }
-    /* reWW (perf): relaxed: inside s_direct_lock, and the token reaches the
-     * executor through KickOff, which orders it; the sequentially consistent
-     * increment drained the title's store buffer at every draw. */
-    __atomic_fetch_add(&r->pending, 1, __ATOMIC_RELAXED);
+    r->used = (uint32_t)s_direct_flips_issued;
+    r->sent++;                          /* inside s_direct_lock, and the token reaches the executor through KickOff, which orders it */
     token = r->slot;
     s_direct_tokens++;
     s_direct_compared += count;
@@ -603,6 +667,32 @@ int nv2a_direct_flip_behind(void)
     if (s_direct_flip_ahead < 0) direct_flip_init();
     return s_direct_flip_ahead > 0 && s_direct_flips_issued - s_direct_flips_done >= s_direct_flip_ahead;
 }
+/* reT2T, title thread, once a flip: index lists nobody drew for half a minute leave before the table is full. Until then it was emptied in one go
+ * (direct_drop_all), once in 16,000 new lists, some ten levels; the frame after that made every list and mesh of the scene anew. 64 slots a flip,
+ * and only while fewer than a quarter of them are free (RESOT_DIRECT_AGE=<slots>, for tests: 16384 = always, 0 = never). */
+static uint64_t s_direct_aged;
+static void direct_age(void)
+{
+    static uint32_t at, below = ~0u;
+    const uint32_t now = (uint32_t)s_direct_flips_issued;
+    if (below == ~0u) { const char *e = getenv("RESOT_DIRECT_AGE"); below = e ? (uint32_t)atoi(e) : NV_DIRECT_SLOTS / 4; }
+    if (s_direct_modeval < 1 || s_direct_free_count >= below) return;
+    EnterCriticalSection(&s_direct_lock);
+    for (uint32_t n = 0; n < 64; n++) {
+        NvDirectRecord *r, **p;
+        at = (at + 1) % NV_DIRECT_SLOTS;
+        r = s_direct_slot[at];
+        if (!r || r->dead || now - r->used < 1800u) continue;
+        p = &s_direct_bucket[((r->va >> 1) ^ (r->count * 2654435761u)) % NV_DIRECT_BUCKETS];
+        while (*p && *p != r) p = &(*p)->next;
+        if (!*p) continue;
+        *p = r->next;
+        r->dead = 1;
+        r->next = s_direct_dead; s_direct_dead = r;     /* the executor frees it once none of its tokens is on the way */
+        s_direct_aged++;
+    }
+    LeaveCriticalSection(&s_direct_lock);
+}
 /* Only while the executor still has submitted work: an idle executor has executed
  * everything it was given, so it is not behind, and the flip waited for was never
  * submitted (D3D can hold it back, e.g. KickOff's 0x2000 branch, which writes no
@@ -634,6 +724,7 @@ void nv2a_direct_flip_wait(void)
         }
     }
     InterlockedIncrement(&s_direct_flips_issued);
+    direct_age();
 }
 /* Executor thread, at a flip token. */
 static void direct_flip_done(void)
@@ -839,7 +930,10 @@ uint32_t *nv2a_direct_up_begin(uint32_t prim, uint32_t words, uint32_t *token)
         const char *e = getenv("RESOT_WARM_SLOTS");
         s_warm_title.on = !(e && *e == '0');
     }
-    if (resot_is_title_thread() && s_warm_title.on) {
+    if (__builtin_expect(s_lane_title.on < 0, 0)) { const char *e = getenv("RESOT_LANE"); s_lane_title.on = !(e && *e == '0'); }
+    const int title = resot_is_title_thread();
+    if (__builtin_expect(title && s_lane_title.on && words <= NV_LANE_MAX, 1) && (data = lane_take(prim, words, token))) return data; /* reT2T */
+    if (title && s_warm_title.on) {
         uint32_t seq = s_warm_title.seq++, k = seq & (NV_WARM_SLOTS - 1);
         __builtin_prefetch(&s_warm[(k + 1) & (NV_WARM_SLOTS - 1)], 1);
         __builtin_prefetch(&s_warm[(k + 1) & (NV_WARM_SLOTS - 1)].inline_words[12], 1);
@@ -850,10 +944,10 @@ uint32_t *nv2a_direct_up_begin(uint32_t prim, uint32_t words, uint32_t *token)
             if (!data) { s_direct_up_refused++; return NULL; }
             s_warm[k].prim = prim;
             s_warm[k].words = words;
-            s_warm[k].token = seq | NV_WARM_TOKEN;
+            s_warm[k].token = (seq & 0x3FFFFFFFu) | NV_WARM_TOKEN;
             s_warm[k].data = data;
             s_warm_title.takes++;
-            *token = seq | NV_WARM_TOKEN;
+            *token = (seq & 0x3FFFFFFFu) | NV_WARM_TOKEN;
             return data;
         }
         s_warm_title.busy++;
@@ -902,12 +996,18 @@ uint32_t *nv2a_direct_up_begin(uint32_t prim, uint32_t words, uint32_t *token)
 
 void nv2a_direct_up_trim(uint32_t token, uint32_t words)
 {
-    up_slot(token)->words = words;   /* before its token is written */
+    if (IS_LANE(token)) lane_at(token)[1] = words;
+    else up_slot(token)->words = words;   /* before its token is written */
 }
 
 /* Executor thread: the slot goes back to the title. */
 static void direct_slot_free(uint32_t token, uint32_t *data)
 {
+    if (__builtin_expect(IS_LANE(token), 1)) {
+        s_direct_up_exec_seq++;
+        __atomic_store_n(&s_lane_tail, (token << 2) + data[-1], __ATOMIC_RELEASE);
+        return;
+    }
     if (token & NV_WARM_TOKEN) {         /* reWW */
         uint32_t k = token & (NV_WARM_SLOTS - 1);
         if (data != s_warm[k].inline_words) {
@@ -939,7 +1039,7 @@ static void direct_reap(void)
     p = &s_direct_dead;
     while (*p) {
         NvDirectRecord *r = *p;
-        if (r->pending) { p = &r->next; continue; }
+        if (r->sent != r->run) { p = &r->next; continue; }
         *p = r->next;
         s_direct_slot[r->slot] = NULL;
         s_direct_free[s_direct_free_count++] = r->slot;
@@ -1017,6 +1117,131 @@ static void direct_execute_pushbuffer(uint32_t token)
 
 /* Executor thread: what walking the list would have ended in. draw_primitive
  * keeps every policy that applies to a pushbuffer draw. */
+/* reT2T: the next draws' data, asked for before they are reached. A frame draws in the last one's order (Order), and a resident mesh
+ * costs some fifteen cache lines: its record, and the guest bytes its check looks at, each a wait of ~150 ns. One step a draw: three
+ * draws ahead the record; two ahead, with the record here, the way that hit last where that is not the first (one draw in five); one
+ * ahead the guest bytes. Hints only: a wrong guess or a full list costs nothing. (Until 25 Dec one or two lines went out a command
+ * and the next draw's record waited behind the bytes of the one before; a recording of the busy scenes, which have three commands
+ * a draw, showed three lines in four asked for too late or never.) RESOT_AHEAD=0: off. */
+static Order s_order_x;                                     /* executor: the frame's index lists by slot */
+static uint32_t s_ahead_rec, s_ahead_way, s_ahead_mesh;     /* places in the last frame's order up to which each step is done */
+static inline const NvDirectResident *ahead_resident(const NvDirectRecord *r)
+{
+    return r->draw.way && r->draw.more ? &r->draw.more[r->draw.way - 1] : &r->draw.resident;
+}
+static void ahead_mesh(const NvDirectRecord *r)
+{
+    const NvDirectResident *q = ahead_resident(r);
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    if (!q->source) return;
+    if (q->bytes > 1024) {
+        const int calm = s_ng_frame_id - q->since >= 60;       /* as ng_resident_hit chooses them */
+        const uint32_t turn = 1 + ((s_ng_frame_id + r->draw.count) & 7);
+        for (uint32_t k = 0; k < 10; k++)
+            if (!calm || !k || k == 9 || k == turn) { ahead_push(mem + q->probe_at[k]); ahead_push(mem + q->probe_at[k] + 63); }
+    } else for (uint32_t k = 0; k < 8 && q->probe_hash[k]; k++) {   /* small: all of it, by its spans (ng_res_probe_hashes) */
+        const uint8_t *p = mem + q->probe_at[k], *end = p + q->probe_hash[k];
+        for (p = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)63); p < end; p += 64) ahead_push(p);
+    }
+}
+static void direct_ahead(void)                              /* before and after a draw */
+{
+    const uint32_t old = s_order_x.now ^ 1u, n = s_order_x.n[old], at = s_order_x.at;
+    const uint16_t *l = s_order_x.id[old];
+    uint32_t rec = s_ahead_rec, way = s_ahead_way, mesh = s_ahead_mesh, end;
+    const NvDirectRecord *r;
+    if (rec < at || rec > at + 3) rec = at;                 /* the order jumped, or a new frame */
+    if (way < at) way = at;
+    if (way > rec) way = rec;
+    if (mesh < at) mesh = at;
+    if (mesh > way) mesh = way;
+    for (end = at + 1 < way ? at + 1 : way; mesh < end; mesh++) if ((r = s_direct_slot[l[mesh]])) ahead_mesh(r);
+    for (end = at + 2 < rec ? at + 2 : rec; way < end; way++)
+        if ((r = s_direct_slot[l[way]]) && ahead_resident(r) != &r->draw.resident) {
+            const char *q = (const char *)ahead_resident(r);
+            for (uint32_t k = 0; k < offsetof(NvDirectResident, key); k += 64) ahead_push(q + k);
+            ahead_push(q + offsetof(NvDirectResident, key) - 1);
+        }
+    for (end = at + 3 < n ? at + 3 : n; rec < end; rec++)
+        if ((r = s_direct_slot[l[rec]]))
+            for (uint32_t k = offsetof(NvDirectRecord, indices); k < offsetof(NvDirectRecord, draw.resident.key); k += 64) {
+                if (rec == at) __builtin_prefetch((const char *)r + k); else ahead_push((const char *)r + k);
+            }
+    s_ahead_rec = rec; s_ahead_way = way; s_ahead_mesh = mesh;
+}
+/* reT2T, RESOT_VERTEX_WATCH=1 (a test): the game's sprites (36-byte vertices, D3D's DrawVertices) lie in three buffers it fills in turn, and only D3D's
+ * wait for a fence keeps it from writing over corners not drawn yet: are they at the executor's draw what they were at the title's draw call? */
+typedef struct { uint32_t va, count, crc, flip; } NvVertexWatch;
+static NvVertexWatch s_vwatch[16384];
+static volatile uint32_t s_vwatch_put, s_vwatch_get;
+int g_nv2a_vertex_watch = -1;
+static uint32_t vertex_watch_crc(uint32_t va, uint32_t bytes)
+{
+    const uint8_t *p = (const uint8_t *)xbox_GetMemoryOffset() + va;
+    uint32_t c = ~0u, i = 0;
+    for (; i + 8 <= bytes; i += 8) { uint64_t v; memcpy(&v, p + i, 8); c = __crc32cd(c, v); }
+    for (; i < bytes; i++) c = __crc32cb(c, p[i]);
+    return c;
+}
+void nv2a_vertex_watch_title(uint32_t va, uint32_t count)
+{
+    static uint32_t flip = ~0u, n, corners, said;
+    NvVertexWatch *w = &s_vwatch[s_vwatch_put & 16383u];
+    if (!count || s_vwatch_put - s_vwatch_get >= 16384u) return;
+    if (flip != (uint32_t)s_direct_flips_issued) {
+        if (flip % 600u == 0 && said++ < 60) fprintf(stderr, "[VWATCH] flip %u: %u sprite draws, %u corners (the three buffers hold 24000)\n", flip, n, corners);
+        flip = (uint32_t)s_direct_flips_issued; n = corners = 0;
+    }
+    w->va = XBOX_CONTIG_BASE | (va & 0x0FFFFFFFu); w->count = count; w->flip = flip; w->crc = vertex_watch_crc(w->va, count * 36u);
+    n++; corners += count;
+    __atomic_store_n(&s_vwatch_put, s_vwatch_put + 1u, __ATOMIC_RELEASE);
+}
+void nv2a_vertex_watch_executor(uint32_t va, uint32_t count)
+{
+    static uint64_t checked, changed, lost; static uint32_t said;
+    uint32_t put = __atomic_load_n(&s_vwatch_put, __ATOMIC_ACQUIRE), at;
+    va = XBOX_CONTIG_BASE | (va & 0x0FFFFFFFu);
+    for (at = s_vwatch_get; at != put; at++) if (s_vwatch[at & 16383u].va == va && s_vwatch[at & 16383u].count == count) break;
+    if (at == put) { lost++; return; }
+    lost += at - s_vwatch_get;
+    {
+        const NvVertexWatch w = s_vwatch[at & 16383u];
+        s_vwatch_get = at + 1u; checked++;
+        if (vertex_watch_crc(w.va, w.count * 36u) != w.crc) {
+            changed++;
+            if (said++ < 300)
+                fprintf(stderr, "[VWATCH] overwritten: sprite of flip %u, title now at %u, executor done %u; %08X, %u corners\n",
+                        w.flip, (uint32_t)s_direct_flips_issued, (uint32_t)s_direct_flips_done, w.va, w.count);
+        }
+        if (checked % 50000u == 0) fprintf(stderr, "[VWATCH] %llu sprite draws checked, %llu overwritten before they were drawn, %llu not matched\n",
+                (unsigned long long)checked, (unsigned long long)changed, (unsigned long long)lost);
+    }
+}
+/* Title: it is about to write into the `bytes` at `va` anew (the next of the sprite buffers, after D3D's wait): is a draw from there still to be executed? This finds every
+ * wait that ends too early, also when the executor then wins the race. */
+static uint32_t s_vwatch_moves, s_vwatch_early, s_vwatch_early_draws, s_vwatch_early_corners;
+void nv2a_vertex_watch_move(uint32_t va, uint32_t bytes)
+{
+    const uint32_t put = s_vwatch_put; uint32_t at = __atomic_load_n(&s_vwatch_get, __ATOMIC_ACQUIRE), n = 0, corners = 0;
+    va = XBOX_CONTIG_BASE | (va & 0x0FFFFFFFu);
+    for (; at != put; at++) if (s_vwatch[at & 16383u].va - va < bytes) { n++; corners += s_vwatch[at & 16383u].count; }
+    s_vwatch_moves++;
+    if (n) { s_vwatch_early++; s_vwatch_early_draws += n; s_vwatch_early_corners += corners; }
+}
+static void vertex_watch_report(void)
+{
+    static uint32_t m, e, d, c;
+    if (g_nv2a_vertex_watch <= 0 || s_vwatch_moves == m) return;
+    fprintf(stderr, "[VWATCH] next sprite buffer taken %u times, %u of them with draws still to come from it (%u draws, %u corners)\n",
+            s_vwatch_moves - m, s_vwatch_early - e, s_vwatch_early_draws - d, s_vwatch_early_corners - c);
+    m = s_vwatch_moves; e = s_vwatch_early; d = s_vwatch_early_draws; c = s_vwatch_early_corners;
+}
+static int direct_ahead_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_AHEAD"); on = !(e && *e == '0'); }
+    return on;
+}
 static void direct_execute(uint32_t token)
 {
     NvDirectRecord *r = token < NV_DIRECT_SLOTS ? s_direct_slot[token] : NULL;
@@ -1028,17 +1253,12 @@ static void direct_execute(uint32_t token)
         return;
     }
     d = &r->draw;
-    {   /* reWW (perf): the record that followed this one last frame (the title's
-         * draw-order predictor) is most likely the next token. Its draw header
-         * and the line holding res_misses/more (read first by the encoder,
-         * beside pending and pred_*, which the title writes every draw) come
-         * from the title's core: start fetching them now. Hints only. */
-        uint32_t ps = r->pred_slot;
-        NvDirectRecord *nx = r->pred_count && ps < NV_DIRECT_SLOTS ? s_direct_slot[ps] : NULL;
-        if (nx) {
-            __builtin_prefetch(&nx->draw);
-            __builtin_prefetch(&nx->draw.res_misses);
-        }
+    const int ahead = direct_ahead_on();
+    if (ahead) {
+        order_frame(&s_order_x, s_ng_frame_id);
+        order_use(&s_order_x, token);
+        direct_ahead();
+        ahead_run(6);
     }
     s_gpu.prim = d->prim;
     s_gpu.idx_count = d->count;
@@ -1047,10 +1267,11 @@ static void direct_execute(uint32_t token)
     g_nv2a_direct_draw = d;
     draw_primitive();
     g_nv2a_direct_draw = NULL;
+    if (ahead) { direct_ahead(); ahead_run(8); }
     s_gpu.idx = s_gpu.idx_buf;
     s_direct_draws++; s_direct_indices += d->count;
     s_gpu.prim = 0;
-    InterlockedDecrement(&r->pending);
+    r->run = r->run + 1;
 }
 
 /* Executor thread: what BEGIN, DRAW_ARRAYS.. and END would have ended in. */
@@ -1077,10 +1298,10 @@ static void direct_execute_up(uint32_t token)
         if (told++ < 8) fprintf(stderr, "[DIRECT] unknown UP token %u\n", token);
         return;
     }
-    data = up_slot(token)->data;
-    s_gpu.prim = up_slot(token)->prim;
+    data = up_data(token);
+    s_gpu.prim = up_prim(token);
     s_gpu.idx_count = 0; s_gpu.imm_count = 0;
-    s_gpu.inline_count = up_slot(token)->words;
+    s_gpu.inline_count = up_words(token);
     memcpy(s_gpu.inline_buf, data, (size_t)s_gpu.inline_count * 4);
     s_direct_ups++; s_direct_up_words += s_gpu.inline_count;
     draw_inline_array();
@@ -1097,15 +1318,21 @@ static void direct_execute_vertex_state(uint32_t token)
         nv2a_pb_dump_recent("unknown vertex state token");
         return;
     }
-    data = up_slot(token)->data;
-    for (uint32_t i = 0; i < NV_VERTEX_ATTRS; i++) {
-        if (data[0]) {
+    data = up_data(token);
+    /* reT2T: most of these set the formats they already have (500 a frame, a hundred loads and stores each) */
+    if (data[0] && (!s_attr_formats_set || memcmp(s_attr_formats, data + 1, sizeof s_attr_formats))) {
+        for (uint32_t i = 0; i < NV_VERTEX_ATTRS; i++) {
             VertexAttr *a = &s_gpu.attr[i];
             a->type = data[1 + i] & 0x0F;
             a->size = (data[1 + i] >> 4) & 0x0F;
             a->stride = (data[1 + i] >> 8) & 0xFF;
         }
-        if (data[17] >> i & 1) s_gpu.attr[i].offset = dma_resolve(data[18 + i]);
+        memcpy(s_attr_formats, data + 1, sizeof s_attr_formats);
+        s_attr_formats_set = 1;
+    }
+    for (uint32_t m = data[17] & ((1u << NV_VERTEX_ATTRS) - 1u); m; m &= m - 1) {
+        const uint32_t i = (uint32_t)__builtin_ctz(m);
+        s_gpu.attr[i].offset = dma_resolve(data[18 + i]);
     }
     direct_slot_free(token, data);
 }
@@ -1119,8 +1346,8 @@ static void direct_execute_packets(uint32_t token)
         nv2a_pb_dump_recent("unknown packets token");
         return;
     }
-    data = up_slot(token)->data;
-    words = up_slot(token)->words;
+    data = up_data(token);
+    words = up_words(token);
     direct_exec_words(data, words); /* reWW: bulk words in one go */
     direct_slot_free(token, data);
 }
@@ -1131,7 +1358,7 @@ static void direct_execute_packets(uint32_t token)
         nv2a_pb_dump_recent("unknown " what " token"); \
         return; \
     } \
-    data = up_slot(token)->data
+    data = up_data(token)
 
 /* Executor thread: a combiner program object as 0x002A2693..0x002A2752 sends it. Word 0
  * is 1 if the final combiner applies, then the object's first 0x39 words. */
@@ -1153,6 +1380,7 @@ static void direct_execute_combiner(uint32_t token)
     s_gpu.rc.final_c0 = p[43];
     s_gpu.rc.final_c1 = p[44];
     s_gpu.rc.control = p[53];
+    s_gpu.rc.dot_mapping = p[55]; s_gpu.rc.stage_input = p[56];   /* reT2T */
     s_gpu.rc_seen = 1;
     direct_slot_free(token, data);
 }
@@ -1173,9 +1401,37 @@ static void direct_execute_immediate(uint32_t token)
 {
     uint32_t *data;
     DIRECT_SLOT("immediate");
-    for (uint32_t i = 1; i < up_slot(token)->words; i++)
+    for (uint32_t i = 1; i < up_words(token); i++)
         imm_vertex_method(data[0] + (i - 1) * 4, data[i]);
     direct_slot_free(token, data);
+}
+
+/* reT2T, executor thread: NV097_RESOT_DIRECT_LIST. The two calls every picture and letter is made of are written
+ * out, the others go through the method table. */
+static void direct_execute_list(uint32_t token)
+{
+    uint32_t *data, n, i, flags;
+    DIRECT_SLOT("vertex list");
+    n = up_words(token); flags = data[0];
+    if (flags & 0x100u) nv2a_pb_exec_method(0, NV097_RESOT_DIRECT_BEGIN, flags & 0xFFu);
+    for (i = 1; i < n; ) {
+        uint32_t m = data[i] & 0xFFFFu, c = data[i] >> 16, k;
+        const uint32_t *w = data + i + 1;
+        if (i + 1 + c > n) break;
+        if (m == NV097_SET_VERTEX4F && c == 4) {
+            memcpy(s_gpu.imm_attr[0], w, 16);
+            s_gpu.imm_used |= 1;
+            imm_emit_vertex();
+        } else if (c == 2 && m > NV097_SET_VERTEX_DATA2F_M && m < NV097_SET_VERTEX_DATA2F_M + NV_VERTEX_ATTRS * 8) {
+            float *a = s_gpu.imm_attr[(m - NV097_SET_VERTEX_DATA2F_M) / 8];
+            memcpy(a, w, 8); a[2] = 0.0f; a[3] = 1.0f;
+            s_gpu.imm_used |= (uint16_t)(1u << ((m - NV097_SET_VERTEX_DATA2F_M) / 8));
+        } else
+            for (k = 0; k < c; k++) imm_vertex_method(m + k * 4, w[k]);
+        i += 1 + c;
+    }
+    direct_slot_free(token, data);
+    if (flags & 0x200u) nv2a_pb_exec_method(0, NV097_RESOT_DIRECT_END, 0);
 }
 
 /* Executor thread: SURFACE_CLIP_HORIZONTAL and _VERTICAL. */
@@ -1208,7 +1464,7 @@ static void direct_execute_constants(uint32_t token)
     uint32_t *data;
     DIRECT_SLOT("constants");
     nv2a_vsh_set_constant_load(data[0]);
-    nv2a_vsh_constant_words(data + 1, up_slot(token)->words - 1);
+    nv2a_vsh_constant_words(data + 1, up_words(token) - 1);
     direct_slot_free(token, data);
 }
 
@@ -1218,7 +1474,7 @@ static void direct_execute_program(uint32_t token)
     uint32_t *data;
     DIRECT_SLOT("program");
     nv2a_vsh_set_load_slot(data[0]);
-    nv2a_vsh_program_words(data + 1, up_slot(token)->words - 1);
+    nv2a_vsh_program_words(data + 1, up_words(token) - 1);
     direct_slot_free(token, data);
 }
 
@@ -1258,7 +1514,16 @@ static void direct_execute_texture(uint32_t token)
         nv2a_pb_dump_recent("unknown texture token");
         return;
     }
-    data = up_slot(token)->data;
+    data = up_data(token);
+#if defined(__SWITCH__)
+    if (!s_tex_record && data[0] < 4) {     /* reT2T: neither the edges nor the filter say whether there is a picture */
+        Texture *t = &s_gpu.texs[data[0]];
+        t->addr_u = data[1] & 0xF; t->addr_v = (data[1] >> 8) & 0xF;
+        t->filter = data[3];
+        direct_slot_free(token, data);
+        return;
+    }
+#endif
     base = NV_TEX_FIRST + data[0] * 0x40;
     tex_stage_method(base + 0x08, data[1]);
     tex_stage_method(base + 0x0C, data[2]);
@@ -1275,8 +1540,9 @@ static void direct_execute_surface(uint32_t token)
         nv2a_pb_dump_recent("unknown surface token");
         return;
     }
-    data = up_slot(token)->data;
+    data = up_data(token);
     s_gpu.pitch = data[0] & 0xFFFFu;
+    s_gpu.zeta_pitch = data[0] >> 16;
     if (s_ftrace == 2)
         fprintf(stderr, "[FTRACE] color offset -> %08X%c", data[1], 10);
     s_gpu.color_offset = data[1];
@@ -1294,7 +1560,7 @@ static void direct_execute_fog(uint32_t token)
         nv2a_pb_dump_recent("unknown fog token");
         return;
     }
-    data = up_slot(token)->data;
+    data = up_data(token);
     s_gpu.fog_enable = data[0];
     if (data[0]) {
         s_gpu.fog_mode = data[1];
@@ -1330,6 +1596,7 @@ static void direct_frame_log(void)
 }
 
 /* Executor thread, at each guest flip. */
+static void vertex_watch_report(void);
 static void direct_flip(void)
 {
     static LARGE_INTEGER last, frequency;
@@ -1342,12 +1609,12 @@ static void direct_flip(void)
     if (now.QuadPart - last.QuadPart < 5 * frequency.QuadPart) return;
     last = now;
     fprintf(stderr, "[DIRECT] %llu tokens, %llu ring words avoided, %llu draws, %llu indices; "
-        "%llu records, %llu lists changed (%llu found only by the full hash), %llu table full, %llu refused\n",
+        "%llu records, %llu lists changed (%llu found only by the full hash), %llu table full, %llu refused; %llu left unused for 30 s\n",
         (unsigned long long)s_direct_tokens, (unsigned long long)s_direct_words,
         (unsigned long long)s_direct_draws, (unsigned long long)s_direct_indices,
         (unsigned long long)s_direct_records, (unsigned long long)s_direct_changed,
         (unsigned long long)s_direct_list_probe_missed,
-        (unsigned long long)s_direct_full, (unsigned long long)s_direct_long);
+        (unsigned long long)s_direct_full, (unsigned long long)s_direct_long, (unsigned long long)s_direct_aged);
     fprintf(stderr, "[DIRECT] draw-order predictor: %llu of %llu lookups found without the buckets\n",
         (unsigned long long)s_direct_pred_hits, (unsigned long long)s_direct_tokens);
     fprintf(stderr, "[DRAWS] by path: direct indexed %llu, pushbuffer %llu, user-pointer %llu; Begin/End token "
@@ -1356,9 +1623,17 @@ static void direct_flip(void)
         (unsigned long long)s_draw_path[0][0], (unsigned long long)s_draw_path[0][1],
         (unsigned long long)s_draw_path[0][2], (unsigned long long)s_draw_path[1][0],
         (unsigned long long)s_draw_path[1][1], (unsigned long long)s_draw_path[1][2]);
-    fprintf(stderr, "[DIRECT] flips: %ld issued, %ld executed; title waited %llu times, %llu after 100 ms\n",
+    {
+    extern volatile uint32_t g_ret2t_fence_waits, g_ret2t_fence_wait_us;   /* kernel_bridge.c: D3D's sleep until a fence */
+    static uint32_t waits, us; static LONG flips;
+    uint32_t w = g_ret2t_fence_waits, u = g_ret2t_fence_wait_us; LONG f = s_direct_flips_issued;
+    fprintf(stderr, "[DIRECT] flips: %ld issued, %ld executed; title waited %llu times, %llu after 100 ms; slept for a fence %u times in %ld frames, %.2f ms a frame\n",
         (long)s_direct_flips_issued, (long)s_direct_flips_done,
-        (unsigned long long)s_direct_flip_waits, (unsigned long long)s_direct_flip_timeouts);
+        (unsigned long long)s_direct_flip_waits, (unsigned long long)s_direct_flip_timeouts, w - waits, (long)(f - flips), f != flips ? (u - us) / 1000.0 / (f - flips) : 0.0);
+    { extern void ret2t_fence_wait_report(long); ret2t_fence_wait_report((long)(f - flips)); }
+    vertex_watch_report();
+    waits = w; us = u; flips = f;
+    }
     fprintf(stderr, "[DIRECT] pushbuffers: %llu runs, %llu draws, %llu records, %llu changed, "
         "%llu not plain packets, %llu table full\n",
         (unsigned long long)s_direct_pb_runs, (unsigned long long)s_direct_pb_draws,
@@ -1370,6 +1645,8 @@ static void direct_flip(void)
     fprintf(stderr, "[DIRECT] long slots: %llu from the arena, %llu by malloc (arena full, busy or too long), %u KB in use\n",
         (unsigned long long)s_up_arena_takes, (unsigned long long)s_up_arena_misses,
         (unsigned)((s_up_arena_head - s_up_arena_tail) / 256u)); /* reWW */
+    fprintf(stderr, "[DIRECT] slot lane: %llu taken (words %u), %llu found it full\n",
+        (unsigned long long)s_lane_title.takes, s_lane_title.head, (unsigned long long)s_lane_title.busy); /* reT2T */
     fprintf(stderr, "[DIRECT] warm slots: %llu taken, %llu in use already (old pool instead); long ones: %llu, %llu did not fit\n",
         (unsigned long long)s_warm_title.takes, (unsigned long long)s_warm_title.busy,
         (unsigned long long)s_warm_at.takes, (unsigned long long)s_warm_at.misses); /* reWW */
@@ -1387,11 +1664,11 @@ static void direct_flip(void)
         fprintf(stderr, "[DIRECT] attr %d: type %u size %u stride %u offset %08X\n", i,
             s_gpu.attr[i].type, s_gpu.attr[i].size, s_gpu.attr[i].stride, s_gpu.attr[i].offset);
     fprintf(stderr, "[DIRECT] resident: %llu hits, %llu changed, %llu new, %llu in the ring; "
-        "%llu bytes uploaded, %llu avoided, %llu resets, %u source bytes; %llu sweeps dropped %llu KB; %llu changes missed by probes; checks: %llu full (small), %llu full, %llu probes\n",
+        "%llu bytes uploaded, %llu avoided, %llu resets, %llu moved in time, %u source bytes; %llu sweeps dropped %llu KB; %llu changes missed by probes; checks: %llu full (small), %llu full, %llu probes\n",
         (unsigned long long)s_direct_res_hits, (unsigned long long)s_direct_res_changed,
         (unsigned long long)s_direct_res_new, (unsigned long long)s_direct_res_ring,
         (unsigned long long)s_direct_res_upload, (unsigned long long)s_direct_res_avoided,
-        (unsigned long long)s_direct_res_resets, s_direct_source_bytes,
+        (unsigned long long)s_direct_res_resets, (unsigned long long)s_direct_res_renewed, s_direct_source_bytes,
         (unsigned long long)s_direct_res_sweeps, (unsigned long long)(s_direct_res_evicted >> 10),
         (unsigned long long)s_direct_res_probe_miss, (unsigned long long)s_direct_res_checks[0],
         (unsigned long long)s_direct_res_checks[1], (unsigned long long)s_direct_res_checks[2]);

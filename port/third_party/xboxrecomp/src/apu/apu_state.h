@@ -155,7 +155,6 @@ typedef struct DSPState {
 typedef struct {
     float f;
     float q;
-    float qnrm;
     float h;
     float b;
     float l;
@@ -167,7 +166,6 @@ typedef struct {
 static inline void setup_svf(sv_filter *sv, float fc, float q, int t) {
     sv->f = fc;
     sv->q = q;
-    sv->qnrm = (float)sqrt(sv->q / 2.0 + 0.01);
     switch (t) {
     case F_LP: sv->op = &(sv->l); break;
     case F_HP: sv->op = &(sv->h); break;
@@ -179,9 +177,10 @@ static inline void setup_svf(sv_filter *sv, float fc, float q, int t) {
 
 static inline float run_svf(sv_filter *sv, float in) {
     float out;
-    in = sv->qnrm * in;
+    /* RE-T2T: no scaling of the input and no waveshaping: the chip's filter is linear and
+     * lets the lows through as they are at any resonance (measured on a console by raddad772,
+     * xemu pull request 3105). A low-passed voice was 3 to 13 dB too quiet. */
     for (int i = 0; i < F_R; i++) {
-        sv->b = flush_to_zero(sv->b - sv->b * sv->b * sv->b * 0.001f);
         sv->h = flush_to_zero(in - sv->l - sv->q * sv->b);
         sv->b = sv->b + sv->f * sv->h;
         sv->l = flush_to_zero(sv->l + sv->f * sv->b);

@@ -222,7 +222,7 @@ PRELUDE.append("static inline __attribute__((always_inline)) uint32_t resot_pk(u
 # game's and asks for each item; the item PF_MID nodes in front (in the cache by then) is handed back so the
 # rule can ask for what it points to. The links are cheap to follow (16-byte nodes side by side, no samples
 # on them in console run 18); the items were not, and 2-3 nodes ahead was far too late for them.
-PRELUDE.append("typedef struct { uint32_t node, k, item[16]; } ResotWalk; extern ResotWalk g_resot_walk[2];")
+PRELUDE.append("typedef struct { uint32_t node, k, item[16]; } ResotWalk; extern ResotWalk g_resot_walk[4];")
 PRELUDE.append("#define PF_FAR 12u\n#define PF_MID 6u")
 PRELUDE.append("static inline __attribute__((always_inline)) void resot_walk_start(ResotWalk *w, uint32_t node) "
                "{ uint32_t i, it; for (i = 0; i < PF_FAR; i++) { it = PK(node + 4u); w->item[i] = it; PF(it); PF(it + 64u); node = PK(node); } "
@@ -230,6 +230,30 @@ PRELUDE.append("static inline __attribute__((always_inline)) void resot_walk_sta
 PRELUDE.append("static inline __attribute__((always_inline)) uint32_t resot_walk_next(ResotWalk *w) "
                "{ uint32_t k = w->k++, it = PK(w->node + 4u); w->item[(k + PF_FAR) & 15u] = it; PF(it); PF(it + 64u); "
                "w->node = PK(w->node); return w->item[(k + PF_MID) & 15u]; }")
+# reT2T: short forms of the game's particle loop (sub_0042C2D0), called by prefetch_rules.txt. Points are three floats;
+# read as 8 + 4 bytes, the way they were written, so that the A57 can forward them from its store queue.
+PRELUDE.append("#ifndef RESOT_RL_POINTS")
+PRELUDE.append("#define RESOT_RL_POINTS")
+PRELUDE.append("#define RP(a) ((uint8_t *)((uintptr_t)(uint32_t)(a) + g_xbox_mem_base_ro))")
+PRELUDE.append("extern uint32_t resot_mesh_tris(uint32_t frame, uint32_t out, uint32_t nrm, uint32_t tri, uint32_t def, uint32_t uvoff);")
+PRELUDE.append("extern uint32_t resot_box_outside(uint32_t obj, uint32_t box);")
+PRELUDE.append("extern uint32_t resot_fire_book(uint32_t part, uint32_t emit, uint32_t obj); extern uint32_t resot_fire_steps(uint32_t rest, uint32_t time, uint32_t out); extern uint64_t resot_test_clock(uint64_t now);")
+PRELUDE.append("static inline __attribute__((always_inline)) RlV rl_pt(uint32_t a) { uint64_t lo; float z; __builtin_memcpy(&lo, RP(a), 8); "
+               "__builtin_memcpy(&z, RP(a) + 8, 4); RlVq q = (RlVq)rl_vs(z); return (RlV)__builtin_shufflevector((RlVq){lo, 0}, q, 0, 2); }")
+PRELUDE.append("static inline __attribute__((always_inline)) void rl_pt_st(uint32_t a, RlV v) { uint64_t lo = ((RlVq)v)[0]; float z = v[2]; "
+               "__builtin_memcpy(RP(a), &lo, 8); __builtin_memcpy(RP(a) + 8, &z, 4); }")
+# to = from * k
+PRELUDE.append("static inline __attribute__((always_inline)) void rl_pt_scale(uint32_t to, uint32_t from, float k) { rl_pt_st(to, (RlV){k, k, k, k} * rl_pt(from)); }")
+# u, v = c * u + s * v, c * v + (0 - s) * u
+PRELUDE.append("static inline __attribute__((always_inline)) void rl_pt_turn(uint32_t u, uint32_t v, float c, float s) { "
+               "RlV U = rl_pt(u), V = rl_pt(v), C = {c, c, c, c}, S = {s, s, s, s}; float m = 0.0f - s; RlV M = {m, m, m, m}; "
+               "rl_pt_st(u, C * U + S * V); rl_pt_st(v, C * V + M * U); }")
+# the four corners p - u - v, p - u + v, p + u + v, p + u - v
+PRELUDE.append("static inline __attribute__((always_inline)) void rl_pt_quad(uint32_t o, uint32_t p, uint32_t u, uint32_t v) { "
+               "RlV P = rl_pt(p), U = rl_pt(u), V = rl_pt(v), A = P - U, B = P + U, r; "
+               "r = A - V; __builtin_memcpy(RP(o), &r, 16); r = A + V; __builtin_memcpy(RP(o) + 12, &r, 16); "
+               "r = B + V; __builtin_memcpy(RP(o) + 24, &r, 16); rl_pt_st(o + 36u, B - V); }")
+PRELUDE.append("#endif")
 PRELUDE_TEXT = "\n".join(PRELUDE) + "\n"
 
 FUNC_START = re.compile(r"^void ([A-Za-z_][0-9A-Za-z_]*)\(void\)\s*$")

@@ -12,6 +12,28 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fp_static as fs  # noqa: E402
 
+
+def open_if_changed(path):
+    """Like open(path, "w"), but the file keeps its time when its contents stay the same: the build then skips what depends on it."""
+    import io
+    class F(io.StringIO):
+        def close(self):
+            if not self.closed:
+                new = self.getvalue()
+                try:
+                    with open(path) as f:
+                        same = f.read() == new
+                except OSError:
+                    same = False
+                if not same:
+                    with open(path, "w") as f:
+                        f.write(new)
+            super().close()
+        def __exit__(self, *a):
+            self.close()
+    return F()
+
+
 FUNC = re.compile(r"^void (sub_[0-9A-Fa-f]+)(_gen)?\(void\)\s*$")
 
 
@@ -50,7 +72,7 @@ def main():
     for n in host:
         if deltas.get(n, 0) != 0:
             del deltas[n]
-    with open(out_path, "w") as o:
+    with open_if_changed(out_path) as o:
         for n in sorted(deltas):
             o.write("%s %d\n" % (n, deltas[n]))
     nz = sum(1 for v in deltas.values() if v)

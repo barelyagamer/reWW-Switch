@@ -9,6 +9,7 @@
  * EEPROM-based encryption on PC.
  */
 
+#include <stdlib.h>
 #include "kernel.h"
 #include "resot_runtime.h"   /* RE-SoT: RESOT_RUNTIME_DEMO for the language */
 #include "../../../../windows/src/options.h"
@@ -153,9 +154,12 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         break;
 
     case XC_VIDEO:
-        /* NTSC with widescreen and HDTV support enabled */
+        /* reT2T: the console keeps these flags in the upper half (XGetVideoFlags at 0x00460DA0 reads bits 16..22);
+         * the value here before, 3, therefore read as "normal 4:3 TV". RESOT_NATIVE_WIDE=1 reports a 16:9 TV: The Two
+         * Thrones then widens its view, HUD, menus and movies itself (byte 0x0092A5C8, set at 0x000BFEB1). */
         if (ValueLength >= sizeof(ULONG)) {
-            *(PULONG)Value = XC_VIDEO_FLAGS_WIDESCREEN | XC_VIDEO_FLAGS_HDTV;
+            const char *wide = getenv("RESOT_NATIVE_WIDE");
+            *(PULONG)Value = wide && *wide == '1' ? 0x00010000u : 0u;
             if (Type) *Type = 4; /* REG_DWORD */
             if (ResultLength) *ResultLength = sizeof(ULONG);
         }
@@ -209,6 +213,20 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
             if (ResultLength) *ResultLength = sizeof(LONG);
         }
         break;
+
+#if defined(__SWITCH__)
+    case XC_MAX_OS: {
+        /* reT2T: the whole block of user settings (GetTimeZoneInformation at 0x0045E481 asks for its 0x100 bytes): the time
+         * zone bias is the second word, UTC = local time + bias. It was all zero, so the game showed its save times in UTC.
+         * The summer-time fields stay 0: the console's current offset has summer time in it already. */
+        extern int resot_nx_utc_offset_minutes(void);
+        memset(Value, 0, ValueLength);
+        if (ValueLength >= 2 * sizeof(LONG)) ((PLONG)Value)[1] = -resot_nx_utc_offset_minutes();
+        if (Type) *Type = 3; /* REG_BINARY */
+        if (ResultLength) *ResultLength = ValueLength;
+        break;
+    }
+#endif
 
     default:
         xbox_log(XBOX_LOG_WARN, XBOX_LOG_XBOX,

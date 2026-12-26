@@ -775,7 +775,7 @@ static void *mcpx_apu_frame_thread(void *arg)
             continue;
         }
 
-#if RESOT_RUNTIME_DEMO
+#if RESOT_RUNTIME_DEMO || defined(__SWITCH__)
         /* RE-SoT: DirectSound halts or traps the front end while it edits
          * the voice lists, and releases it within a few milliseconds. This
          * thread used to keep the clock running meanwhile and send the
@@ -785,8 +785,13 @@ static void *mcpx_apu_frame_thread(void *arg)
          * boundary (logs/apu-out.wav), heard as stutter. Like xemu's frame
          * thread, wait for the front end instead, still answering the
          * doorbell and the interrupt it needs to be released, and let
-         * throttle() make the frames up afterwards (APU_CATCH_UP_US). */
+         * throttle() make the frames up afterwards (APU_CATCH_UP_US).
+         * reT2T: here too: The Two Thrones' recordings had one whole block of digital
+         * zero every four to five minutes, in the middle of a sound (live33: at 241.6,
+         * 447.5, 653.9 s). At most 40 ms: a front end left halted for longer must not
+         * stop what else this thread sends out. */
         {
+            static int64_t held_since;
             int xcnt = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
                                 NV_PAPU_SECTL_XCNTMODE);
             uint32_t fe = qatomic_read(&d->regs[NV_PAPU_FECTL]);
@@ -794,6 +799,8 @@ static void *mcpx_apu_frame_thread(void *arg)
                 && (fe & (NV_PAPU_FECTL_FEMETHMODE_TRAPPED
                           | NV_PAPU_FECTL_FEMETHMODE_HALTED))) {
                 int64_t t0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+                if (!held_since) held_since = t0;
+                if (t0 - held_since > 40000) goto held_long;
                 mcpx_apu_dsp_ack_poll(d);
                 if (d->set_irq) {
                     update_irq(d);
@@ -804,6 +811,8 @@ static void *mcpx_apu_frame_thread(void *arg)
                 s_apu_held_us += qemu_clock_get_us(QEMU_CLOCK_REALTIME) - t0;
                 continue;
             }
+            held_since = 0;
+        held_long: ;
         }
         /* Pace each block once, however often the front end held it. */
         if (d->ep_frame_div != s_apu_paced_div) {
@@ -1006,6 +1015,9 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
 uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size);
 void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size);
 
+uint32_t mcpx_apu_gp_read(uint32_t offset, unsigned size);      /* RE-T2T: apu_dsp.c */
+void mcpx_apu_gp_write(uint32_t offset, uint32_t value, unsigned size);
+
 /* Dispatch a VP-region access (offset 0x20000-0x2FFFF from APU base) */
 void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
                              unsigned int size, bool is_write)
@@ -1023,7 +1035,9 @@ void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
             mcpx_apu_write(d, addr, val, size);
         }
     }
-    /* GP (0x30000) and EP (0x50000) regions ignored for now */
+    else if (addr >= 0x30000 && addr < 0x34000 && is_write)    /* RE-T2T */
+        mcpx_apu_gp_write((uint32_t)addr - 0x30000u, (uint32_t)val, size);
+    /* the rest of GP (0x30000) and EP (0x50000) ignored for now */
 }
 
 /* ============================================================
@@ -1038,6 +1052,8 @@ uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size)
         return mcpx_apu_vp_read(d, addr - 0x20000, size);
     } else if (addr < 0x20000) {
         return mcpx_apu_read(d, (hwaddr)addr, size);
+    } else if (addr >= 0x30000 && addr < 0x34000) {     /* RE-T2T: the sound DSP's own memory (apu_dsp.c) */
+        return mcpx_apu_gp_read((uint32_t)addr - 0x30000u, size);
     }
     return 0;
 }

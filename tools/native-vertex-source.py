@@ -19,7 +19,7 @@ def header(check, text):
     # RE-SoT: the NaN test is on the bits (an optimizer may assume f != f is
     # never true and drop it; the Switch's uam/Mesa did, and NaN fog became
     # full fog on near-camera geometry).
-    helpers = helpers.replace("asuint(", "floatBitsToUint(")
+    helpers = helpers.replace("asuint(", "floatBitsToUint(").replace("asfloat(", "uintBitsToFloat(")  # reT2T
     glsl = "#version 450\n"
     # RE-SoT: match native HLSL's precise position path for multipass depth
     # comparisons. Keep position invariant across translated programs too.

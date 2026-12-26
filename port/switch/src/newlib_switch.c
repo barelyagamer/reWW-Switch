@@ -238,6 +238,13 @@ void resot_nx_thread_encoder(void)
     fprintf(stderr, "[THREAD] encoder: core 2, priority 0x2B (0x%X 0x%X)\n", a, b);
 }
 
+/* reT2T: work nobody waits for (kernel_file.c, the filler file of a save): core 2, below every thread of the game. */
+void resot_nx_thread_behind(void)
+{
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4);
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+}
+
 /* Host files the guest has open, by path, for sharing one descriptor between
  * guest handles. Horizon's file system refuses to open a file again while
  * another open of it can write (the Xbox title holds its raw Partition0.img
@@ -530,4 +537,17 @@ Result __wrap_condvarWaitTimeout(CondVar *c, Mutex *m, u64 timeout)
     }
     return r;
 #undef s_waitwho
+}
+
+/* reT2T: minutes the console's own clock is ahead of UTC now (time zone and summer time from the system settings), for the
+ * dates the game shows beside its saves. RESOT_UTC_OFFSET=minutes answers something else (the emulator is set to UTC). */
+int resot_nx_utc_offset_minutes(void)
+{
+    const char *e = getenv("RESOT_UTC_OFFSET");
+    TimeCalendarTime t;
+    TimeCalendarAdditionalInfo info;
+    u64 now = 0;
+    if (e && *e) return atoi(e);
+    if (R_FAILED(timeGetCurrentTime(TimeType_Default, &now)) || R_FAILED(timeToCalendarTimeWithMyRule(now, &t, &info))) return 0;
+    return (int)(info.offset / 60);
 }

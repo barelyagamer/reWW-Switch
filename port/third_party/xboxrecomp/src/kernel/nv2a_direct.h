@@ -68,6 +68,9 @@
  * by the title before each one. Its Begin, index and End packets are direct draws with
  * resident geometry; every other packet is still applied as an NV2A method, in order. */
 #define NV097_RESOT_DIRECT_PUSHBUFFER 0x1F7C
+/* reT2T: a whole Begin/End, or a piece of a long one: a slot whose word 0 is the primitive | first piece << 8 | last
+ * piece << 9, then per call the vertex method | its word count << 16 and the words (direct_hooks.c, list_send). */
+#define NV097_RESOT_DIRECT_LIST 0x1F78
 /* Vertex arrays: a slot of 34 words, see direct_execute_arrays_state. */
 #define NV097_RESOT_DIRECT_VERTEX_STATE 0x1FD4
 /* One texture stage's address, filter and control: a slot of stage and three words. */
@@ -98,22 +101,28 @@
 #define NV_DIRECT_MAX_CHANGES 3
 
 typedef struct {
-    ResotGeometryKey key;     /* layout, formats, current values and source spans */
+    /* reT2T: what a hit reads comes first and together; the key is 372 bytes, six cache lines that every draw of every
+     * frame fetched from memory to compare. A hit now compares print, a hash of what the key is made from (ng_resident_print). */
+    uint64_t print;
     uint8_t *source;          /* copy of the vertex source spans, compared exactly */
     uint32_t bytes;
     uint32_t generation;      /* resident store generation, 0 = never stored */
     uint32_t vertex_offset, index_offset, vertices, indices;
-    uint32_t changes;
     uint32_t checked_frame;   /* RE-SoT: frame whose full compare found it unchanged */
     uint32_t used_frame;      /* RE-SoT: last frame drawn from the store (eviction) */
     uint32_t full_frame;      /* RE-SoT: frame of the last byte-for-byte compare */
+    uint32_t since;           /* reT2T: frame these bytes were stored in: a mesh unchanged for long needs fewer looks */
+    uint32_t changes;
     /* reWW: nonzero when stored as raw guest streams (ng_raw_resident_store): their
      * places after vertex_offset and the pipeline's view of them */
     uint32_t raw_streams, raw_off[4], raw_stride[4], raw_attr[8];
     /* reWW (perf): hashes of the ten probe windows of source, taken when it is
      * copied (ng_resident_store): a probe reads the guest's bytes only. */
+    uint32_t probe_at[10];    /* reT2T: their guest addresses and lengths, worked out once; length 0: none */
+    uint8_t probe_n[12];
     uint64_t probe_hash[10];
     uint64_t full_hash; /* reWW: of all of source, for the full check (ng_res_full_hash) */
+    ResotGeometryKey key;     /* layout, formats, current values and source spans */
 } NvDirectResident;
 
 /* reWW: one index list is drawn with several vertex buffers (console run 2,
@@ -126,9 +135,10 @@ typedef struct {
 typedef struct {
     uint32_t prim, count;
     uint16_t lo, hi;
-    NvDirectResident resident; /* executor thread only */
-    NvDirectResident *more;    /* reWW: ways 1..NV_DIRECT_WAYS-1, or NULL */
     uint32_t res_misses;       /* reWW: stores since the last hit (any way) */
+    uint32_t way;              /* reT2T: the way that hit last (ng_resident_hit) */
+    NvDirectResident *more;    /* reWW: ways 1..NV_DIRECT_WAYS-1, or NULL */
+    NvDirectResident resident; /* executor thread only */
 } NvDirectDraw;
 
 /* Read by the host renderer while the executor replays one draw;

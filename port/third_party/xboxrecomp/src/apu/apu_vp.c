@@ -21,6 +21,7 @@
 
 #include "apu_state.h"
 #include "fpconv.h"
+#include "apu_ears.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #define VP_NEON 1
@@ -77,9 +78,18 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
  * Filter helpers
  * ============================================================ */
 
+/* RE-T2T: 3D voices (apu_ears.h): the directions DirectSound has given to the chip, the ears
+ * of each voice, and how loud each send of a voice was in the last block.
+ * RESOT_SOUND_SIDES=0: no direction, both ears hear the voice as it is. */
+static EarPair s_directions[HRTF_ENTRY_COUNT];
+static VoiceEars s_ears[MCPX_HW_MAX_3D_VOICES];
+static float s_sent[MCPX_HW_MAX_VOICES][8];
+
 static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
 {
     assert(v < MCPX_HW_MAX_VOICES);
+    if (v < MCPX_HW_MAX_3D_VOICES) memset(&s_ears[v], 0, sizeof s_ears[v]);
+    memset(s_sent[v], 0, sizeof s_sent[v]);
     /* RE-SoT: a reused voice must not inherit another sound's cached input. */
     resot_audio_resampler_reset(&d->vp.filters[v].sample_rate);
     memset(&d->vp.filters[v].svf, 0, sizeof(d->vp.filters[v].svf));
@@ -127,7 +137,7 @@ typedef struct VoiceMemo {
     float rate_in, rate;                 /* 1 / 2^x */
     int16_t fc[2];
     uint16_t q[2];
-    float fc_f[2], q_f[2], qnrm[2];      /* filter settings */
+    float fc_f[2], q_f[2];               /* filter settings */
     bool rate_ok, filter_ok[2];
     uint8_t channels;                    /* 0: no ADPCM block held */
     uint8_t size;
@@ -138,7 +148,7 @@ static VoiceMemo s_memo[MCPX_HW_MAX_VOICES];
 
 /* reWW: the mix goes to bins nothing reads (the reverb and effect sends, for a DSP
  * that is not here) only when a multipass voice may read them back. */
-#define VP_BINS_HEARD 0x7BFu             /* 0-5, 7-10: mcpx_apu_dsp_frame */
+#define VP_BINS_HEARD 0x7F7u             /* 0-2, 4-10: mcpx_apu_dsp_frame */
 static bool s_multipass_seen;
 static uint32_t s_bins_mixed = 0xFFFFFFFFu;
 
@@ -230,10 +240,10 @@ static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
  * ============================================================ */
 
 static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
-                               int8_t value)
+                               uint8_t value)
 {
     int entry = d->vp.hrtf.current_entry;
-    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
+    s_directions[entry].tap[channel][coeff_idx] = ear_tap(value);
 }
 
 /* ============================================================
@@ -431,13 +441,6 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         voice_set_mask(d, (uint16_t)current_voice,
                        NV_PAVS_VOICE_CFG_HRTF_TARGET,
                        NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE, handle);
-        if (current_voice < MCPX_HW_MAX_3D_VOICES &&
-            handle != HRTF_NULL_HANDLE) {
-            assert(handle < HRTF_ENTRY_COUNT);
-            hrtf_filter_set_target_params(&d->vp.filters[current_voice].hrtf,
-                                          d->vp.hrtf.entries[handle].hrir,
-                                          d->vp.hrtf.entries[handle].itd);
-        }
         break;
     }
 
@@ -571,25 +574,27 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     default:
         /* Handle range-based cases that can't use case ranges in MSVC */
         if (method >= NV1BA0_PIO_SET_HRIR && method < NV1BA0_PIO_SET_HRIR_X) {
-            assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
+            if (d->vp.hrtf.current_entry >= HRTF_ENTRY_COUNT) break;
             slot = (method - NV1BA0_PIO_SET_HRIR) / 4;
-            int8_t left0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
-            int8_t right0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
-            int8_t left1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
-            int8_t right1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
+            uint8_t left0 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
+            uint8_t right0 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
+            uint8_t left1 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
+            uint8_t right1 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
             int coeff_idx = slot * 2;
             set_hrir_coeff_tar(d, 0, coeff_idx, left0);
             set_hrir_coeff_tar(d, 1, coeff_idx, right0);
             set_hrir_coeff_tar(d, 0, coeff_idx + 1, left1);
             set_hrir_coeff_tar(d, 1, coeff_idx + 1, right1);
         } else if (method == NV1BA0_PIO_SET_HRIR_X) {
-            assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
-            int8_t left30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
-            int8_t right30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
+            if (d->vp.hrtf.current_entry >= HRTF_ENTRY_COUNT) break;
+            uint8_t left30 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
+            uint8_t right30 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
             int16_t itd = (int16_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
             set_hrir_coeff_tar(d, 0, 30, left30);
             set_hrir_coeff_tar(d, 1, 30, right30);
             d->vp.hrtf.entries[d->vp.hrtf.current_entry].itd = s6p9_to_float(itd);
+            ear_delay(&s_directions[d->vp.hrtf.current_entry], s6p9_to_float(itd));
+            s_directions[d->vp.hrtf.current_entry].serial++;    /* the last one DirectSound writes */
         } else if (method >= NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET &&
                    method < NV1BA0_PIO_SET_SSL_SEGMENT_LENGTH + 8 * 64) {
             assert((method & 0x3) == 0);
@@ -1181,13 +1186,17 @@ typedef struct VoiceMix {
     uint8_t channels;
     uint8_t sends;      /* bit b: gain[b] goes to bin[b] */
     bool lpf;
+    float sent[8];      /* the gains of the last block */
+    bool ears;          /* a 3D voice: sends 0 and 1 are the left ear, 2 and 3 the right one, */
+    uint8_t direction;  /* heard from there (s_directions), */
+    float low[2];       /* after these low-passes: all sends but the echo's, the echo's */
 } VoiceMix;
 static VoiceMix s_mix[VOICE_MIX_MAX + 1];
 static int s_mix_count;
 
 #ifdef VP_NEON
 typedef struct FilterLanes {
-    float f[16], q[16], qnrm[16], b[16], l[16], h[16];
+    float f[16], q[16], b[16], l[16], h[16];
     float io[NUM_SAMPLES_PER_FRAME][16];
     sv_filter *sv[16];
     VoiceMix *mix[16];
@@ -1197,16 +1206,15 @@ typedef struct FilterLanes {
 
 static inline __attribute__((always_inline)) void filter_run(FilterLanes *x, const int groups)
 {
-    const float32x4_t k = vdupq_n_f32(0.001f), one = vdupq_n_f32(1.0f), minus = vdupq_n_f32(-1.0f);
-    float32x4_t b[4], l[4], h[4], f[4], q[4], n[4];
+    const float32x4_t one = vdupq_n_f32(1.0f), minus = vdupq_n_f32(-1.0f);
+    float32x4_t b[4], l[4], h[4], f[4], q[4];
     for (int g = 0; g < groups; g++) {
         b[g] = vld1q_f32(x->b + 4 * g); l[g] = vld1q_f32(x->l + 4 * g); h[g] = vdupq_n_f32(0.0f);
-        f[g] = vld1q_f32(x->f + 4 * g); q[g] = vld1q_f32(x->q + 4 * g); n[g] = vld1q_f32(x->qnrm + 4 * g);
+        f[g] = vld1q_f32(x->f + 4 * g); q[g] = vld1q_f32(x->q + 4 * g);
     }
     for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
         for (int g = 0; g < groups; g++) {
-            float32x4_t in = vmulq_f32(n[g], vld1q_f32(x->io[i] + 4 * g));
-            b[g] = vsubq_f32(b[g], vmulq_f32(vmulq_f32(vmulq_f32(b[g], b[g]), b[g]), k));
+            float32x4_t in = vld1q_f32(x->io[i] + 4 * g);
             h[g] = vsubq_f32(vsubq_f32(in, l[g]), vmulq_f32(q[g], b[g]));
             b[g] = vaddq_f32(b[g], vmulq_f32(f[g], h[g]));
             l[g] = vaddq_f32(l[g], vmulq_f32(f[g], b[g]));
@@ -1220,7 +1228,7 @@ static inline __attribute__((always_inline)) void filter_run(FilterLanes *x, con
 static VP_HOT void filter_lanes(FilterLanes *x)
 {
     for (int i = x->count; i & 3; i++) {    /* lanes nobody uses */
-        x->f[i] = x->q[i] = x->qnrm[i] = x->b[i] = x->l[i] = 0.0f;
+        x->f[i] = x->q[i] = x->b[i] = x->l[i] = 0.0f;
         for (int s = 0; s < NUM_SAMPLES_PER_FRAME; s++) x->io[s][i] = 0.0f;
     }
     switch ((x->count + 3) / 4) {
@@ -1261,7 +1269,7 @@ static VP_HOT void filter_add(FilterLanes *x, MCPXAPUState *d, VoiceMix *m)
     if (x->count + lanes > 16) filter_lanes(x);
     for (int ch = 0; ch < lanes; ch++) {
         int i = x->count++;
-        x->f[i] = sv[ch].f; x->q[i] = sv[ch].q; x->qnrm[i] = sv[ch].qnrm;
+        x->f[i] = sv[ch].f; x->q[i] = sv[ch].q;
         x->b[i] = sv[ch].b; x->l[i] = sv[ch].l;
         x->sv[i] = sv; x->mix[i] = m; x->side[i] = same ? 2 : (uint8_t)ch;
         for (int s = 0; s < NUM_SAMPLES_PER_FRAME; s++) x->io[s][i] = m->samples[s][ch];
@@ -1269,13 +1277,73 @@ static VP_HOT void filter_add(FilterLanes *x, MCPXAPUState *d, VoiceMix *m)
 }
 #endif
 
+/* RESOT_SOUND_LOG=1: once a second, for each 3D voice heard: how much later the left ear hears it,
+ * what it asked for and what reached the ears and the echo ("[SOUND]" lines; the bins are told
+ * by apu_dsp.c). */
+int mcpx_apu_sound_log(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *s = getenv("RESOT_SOUND_LOG");
+        on = s && *s == '1';
+    }
+    return on;
+}
+static struct { float ear[2], echo, vol[3], low[2]; int late, blocks; } s_told[MCPX_HW_MAX_3D_VOICES];
+
+static float sound_log_sum(const float *x, float gain)
+{
+    float sum = 0.0f;
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) sum += x[i] * x[i];
+    return sum * gain * gain;
+}
+
+static void sound_log_voice(const VoiceMix *x, const float *const in[8])
+{
+    const EarPair *p = &s_ears[x->v].now;
+    for (int n = 0; n < 8; n++) {
+        if (!(x->sends >> n & 1)) continue;
+        if (n < 4) s_told[x->v].ear[n >> 1] += sound_log_sum(in[n], x->gain[n]);
+        if (x->bin[n] == 10) s_told[x->v].echo += sound_log_sum(in[n], x->gain[n]);
+    }
+    s_told[x->v].late = p->late[0] - p->late[1];
+    for (int k = 0; k < 2; k++) s_told[x->v].low[k] = x->low[k];
+    for (int n = 0; n < 8; n++)
+        for (int k = 0; k < 3; k++)
+            if (x->bin[n] == (k == 0 ? 6 : k == 1 ? 8 : 10)) s_told[x->v].vol[k] = -x->vol[n] / 64.0f;
+    s_told[x->v].blocks++;
+}
+
+static void sound_log_second(MCPXAPUState *d)
+{
+    static int blocks;
+    if (++blocks < 1500) return;
+    blocks = 0;
+    for (int v = 0; v < MCPX_HW_MAX_3D_VOICES; v++) {
+        if (!s_told[v].blocks) continue;
+        float n = (float)(s_told[v].blocks * NUM_SAMPLES_PER_FRAME);
+        fprintf(stderr, "[SOUND] v%02d side %+.2f (delay %+d) asked front %.1f back %.1f echo %.1f dB,"
+                        " heard left %.1f right %.1f echo %.1f dB, %d ms, low %.2f %.2f, sample %08X\n",
+                v, s_told[v].late / 30.0f, s_told[v].late, s_told[v].vol[0], s_told[v].vol[1], s_told[v].vol[2],
+                10.0f * log10f(s_told[v].ear[0] / n + 1e-12f), 10.0f * log10f(s_told[v].ear[1] / n + 1e-12f),
+                10.0f * log10f(s_told[v].echo / n + 1e-12f), s_told[v].blocks * 2 / 3, s_told[v].low[0], s_told[v].low[1],
+                vget(voice_ptr(d, (uint32_t)v), NV_PAVS_VOICE_CUR_PSL_START, NV_PAVS_VOICE_CUR_PSL_START_BA));
+    }
+    memset(s_told, 0, sizeof s_told);
+}
+
 static VP_HOT void voice_mix_flush(MCPXAPUState *d,
                                    float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
                                    float sample_buf[NUM_SAMPLES_PER_FRAME][2])
 {
+    static int sides = -1;
     int count = s_mix_count;
     s_mix_count = 0;
     if (!count) return;
+    if (sides < 0) {
+        const char *s = getenv("RESOT_SOUND_SIDES");
+        sides = !(s && *s == '0');
+    }
 #ifdef VP_NEON
     {
         static FilterLanes lanes;
@@ -1294,20 +1362,35 @@ static VP_HOT void voice_mix_flush(MCPXAPUState *d,
 #endif
     for (int m = 0; m < count; m++) {
         const VoiceMix *x = &s_mix[m];
-        for (int b = 0; b < 8; b++) {
-            if (!(x->sends >> b & 1)) continue;
-            float *out = mixbins[x->bin[b]];
-            float g = x->gain[b];
-            unsigned int side = b % x->channels;
+        float side[2][NUM_SAMPLES_PER_FRAME], ear[2][NUM_SAMPLES_PER_FRAME];
+        const float *in[8];
 #ifdef VP_NEON
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i += 4)
-                vst1q_f32(out + i, vaddq_f32(vld1q_f32(out + i),
-                                             vmulq_n_f32(vld2q_f32(x->samples[i]).val[side], g)));
-#else
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
-                out[i] += g * x->samples[i][side];
-#endif
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i += 4) {
+            float32x4x2_t p = vld2q_f32(x->samples[i]);
+            vst1q_f32(side[0] + i, p.val[0]);
+            vst1q_f32(side[1] + i, p.val[1]);
         }
+#else
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            side[0][i] = x->samples[i][0];
+            side[1][i] = x->samples[i][1];
+        }
+#endif
+        for (int b = 0; b < 8; b++) in[b] = side[b % x->channels];
+        if (x->ears) {
+            VoiceEars *e = &s_ears[x->v];
+            ear_low(&e->low[1], x->low[1], side[0], side[1]);       /* what the echo hears of it */
+            ear_low(&e->low[0], x->low[0], side[0], side[0]);
+            in[5] = in[7] = side[1];
+            if (sides) {
+                ears_block(e, side[0], &s_directions[x->direction], x->direction, (x->sends & 3 ? 1 : 0) | (x->sends & 12 ? 2 : 0), ear);
+                in[0] = in[1] = ear[0];
+                in[2] = in[3] = ear[1];
+            }
+            if (mcpx_apu_sound_log()) sound_log_voice(x, in);
+        }
+        for (int b = 0; b < 8; b++)
+            if (x->sends >> b & 1) ear_send(mixbins[x->bin[b]], in[b], x->sent[b], x->gain[b]);
 
         /* VP monitor mix */
         if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
@@ -1355,7 +1438,8 @@ static int voice_resample(MCPXAPUState *d, uint8_t *vp, uint16_t v, float sample
 {
     VoiceResampleSource source = { d, vp, v };
     return resot_audio_resample(&d->vp.filters[v].sample_rate, samples,
-                               requested_num, rate, voice_resample_read, &source);
+                               requested_num, rate, !vget(vp, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_STEREO),
+                               voice_resample_read, &source);
 }
 
 /* ============================================================
@@ -1520,30 +1604,13 @@ static VP_HOT void voice_process(MCPXAPUState *d,
                 memo->fc_f[ch] = clampf(powf(2, fc / 4096.0f), 0.003906f, 1.0f);
                 memo->q_f[ch] = clampf(q / (1.0f * 0x8000), 0.079407f, 1.0f);
                 setup_svf(&sv[ch], memo->fc_f[ch], memo->q_f[ch], F_LP);
-                memo->qnrm[ch] = sv[ch].qnrm;
                 memo->fc[ch] = fc;
                 memo->q[ch] = q;
                 memo->filter_ok[ch] = true;
             }
             sv[ch].f = memo->fc_f[ch];
             sv[ch].q = memo->q_f[ch];
-            sv[ch].qnrm = memo->qnrm[ch];
             sv[ch].op = &sv[ch].l;
-        }
-    }
-
-    /* HRTF processing for 3D voices */
-    if (v < MCPX_HW_MAX_3D_VOICES && g_config.audio.hrtf) {
-        uint16_t hrtf_handle =
-            (uint16_t)vget(vp, NV_PAVS_VOICE_CFG_HRTF_TARGET,
-                                     NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
-        if (hrtf_handle != HRTF_NULL_HANDLE) {
-            if (lpf)    /* comes before this one, so not with the batch */
-                for (int ch = 0; ch < 2; ch++)
-                    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
-                        samples[i][ch] = fminf(fmaxf(run_svf(&d->vp.filters[v].svf[ch], samples[i][ch]), -1.0f), 1.0f);
-            lpf = false;
-            hrtf_filter_process(&d->vp.filters[v].hrtf, samples, samples);
         }
     }
 
@@ -1553,20 +1620,26 @@ static VP_HOT void voice_process(MCPXAPUState *d,
     mix->channels = (uint8_t)channels;
     mix->ea = ea_value;
     mix->sends = 0;
-    for (int b = 0; b < 8; b++) {
-        float g = ea_value;
-        float hr;
-        if ((v < MCPX_HW_MAX_3D_VOICES) && (b < 4)) {
-            hr = (float)(1 << d->vp.hrtf_headroom);
-        } else {
-            hr = (float)(1 << d->vp.submix_headroom[bin[b]]);
+    mix->ears = false;
+    if (v < MCPX_HW_MAX_3D_VOICES) {
+        uint32_t direction = vget(vp, NV_PAVS_VOICE_CFG_HRTF_TARGET, NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
+        mix->channels = 1;              /* its first channel alone */
+        if (direction < HRTF_ENTRY_COUNT) {
+            uint32_t low = fmode ? vget(vp, NV_PAVS_VOICE_TAR_FCB, 0xFFFFFFFFu) : 0;
+            mix->ears = true;
+            mix->direction = (uint8_t)direction;
+            mix->low[0] = (float)(low & 0xFFFFu) / 65536.0f;
+            mix->low[1] = (float)(low >> 16) / 65536.0f;
         }
-        g *= attenuate(vol[b]) / hr;
+    }
+    for (int b = 0; b < 8; b++) {
+        float g = ea_value * attenuate(vol[b]) / (float)(1 << d->vp.submix_headroom[bin[b]]);
         mix->vol[b] = vol[b];
         mix->bin[b] = (uint8_t)bin[b];
-        if (g == 0.0f || !(s_bins_mixed >> bin[b] & 1)) continue;
-        mix->gain[b] = g;
-        mix->sends |= 1u << b;
+        if (!(s_bins_mixed >> bin[b] & 1) || (v < MCPX_HW_MAX_3D_VOICES && b < 4 && !mix->ears)) g = 0.0f;
+        mix->sent[b] = s_sent[v][b];
+        mix->gain[b] = s_sent[v][b] = g;
+        if (g != 0.0f || mix->sent[b] != 0.0f) mix->sends |= 1u << b;
     }
     if (++s_mix_count == VOICE_MIX_MAX)
         voice_mix_flush(d, mixbins, sample_buf);
@@ -1606,8 +1679,9 @@ VP_HOT void mcpx_apu_vp_frame(MCPXAPUState *d,
             NV_PAPU_FECTL_FEMETHMODE_FREE_RUNNING)
         return;
 
-    s_bins_mixed = (s_multipass_seen || d->regs[NV_PAPU_TVLMP] != 0xFFFF)
+    s_bins_mixed = (s_multipass_seen || d->regs[NV_PAPU_TVLMP] != 0xFFFF || mcpx_apu_sound_log())
                  ? 0xFFFFFFFFu : VP_BINS_HEARD;   /* reWW */
+    if (mcpx_apu_sound_log()) sound_log_second(d);
 
     for (int list = 0; list < 3; list++) {
         hwaddr top, current, next;

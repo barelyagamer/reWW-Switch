@@ -68,6 +68,17 @@ static inline ResotGeometryEntry *resot_geometry_slot(ResotGeometryCache *cache,
      * executor's samples (retail, heavy scene, D3D12, 2026-11-02). */
     uint32_t hash=2166136261u,step=key->indices>64?key->indices/64:1;
     const uint32_t *w=(const uint32_t*)key;
+#if defined(__SWITCH__) && defined(__ARM_FEATURE_CRC32)
+    /* reT2T: eight bytes an instruction; indices by fours where the list is short, else 16 of the 64 spread places in fours */
+    {
+        const uint8_t *k=(const uint8_t*)key,*x=(const uint8_t*)indices; uint64_t v; uint32_t n=key->indices*2,at,jump=n>512?(n/64)&~7u:8;
+        for(at=0;at+8<=sizeof *key;at+=8) { memcpy(&v,k+at,8); hash=__builtin_aarch64_crc32cx(hash,v); }
+        for(at=0;at+8<=n;at+=jump) { memcpy(&v,x+at,8); hash=__builtin_aarch64_crc32cx(hash,v); }
+        if(n>=8) { memcpy(&v,x+n-8,8); hash=__builtin_aarch64_crc32cx(hash,v); }
+        else for(at=0;at<key->indices;at++) hash=__builtin_aarch64_crc32cw(hash,indices[at]);
+        return &cache->entry[(hash^hash>>16)&(RESOT_GEOMETRY_ENTRIES-1)];
+    }
+#endif
     for(uint32_t i=0;i<sizeof *key/4;i++) hash=(hash^w[i])*16777619u;
     for(uint32_t i=0;i<key->indices;i+=step) hash=(hash^indices[i])*16777619u;
     if(key->indices) hash=(hash^indices[key->indices-1])*16777619u;

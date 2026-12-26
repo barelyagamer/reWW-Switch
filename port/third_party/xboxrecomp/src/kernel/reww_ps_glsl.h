@@ -136,6 +136,36 @@ static inline RwVal rw_alpha(RwOut *o, const RwReg *q, uint32_t b)
     }
     return rw_map_in(o, 0, x, b);
 }
+/* reT2T: a stage that looks its texture up with the result of the stage before (p),
+ * as NV2A's texture modes do: 15 with alpha and red, 16 with green and blue (T2T's
+ * last pass: the picture's tone from a 256x1 table), 6 the own coordinates shifted
+ * by that texel's blue and green, signed bytes, through a 2x2 matrix (heat haze:
+ * the picture behind, read through a ripple texture). The matrix is in subr[2s] as
+ * 00 01 11 10 (ng_constants). The signed bytes are filtered after their sign is
+ * known: four texels, weighted here. The guest border is not applied. */
+static inline void rw_dependent(RwOut *o, uint32_t s, uint32_t mode, const RwReg *p, int ripple)
+{
+    if (mode == 6) {
+        uint32_t q = s - 1;
+        if (ripple) rw_put(o, " vec2 bw%u=fract(u%u*vec2(textureSize(tex%u,0))-0.5);\n"
+            " vec4 bx%u=textureGather(tex%u,u%u,2),by%u=textureGather(tex%u,u%u,1);\n"
+            " bx%u-=step(0.5,bx%u)*1.00392157;by%u-=step(0.5,by%u)*1.00392157;\n"
+            " vec2 bd%u=2.00787402*vec2(mix(mix(bx%u.w,bx%u.z,bw%u.x),mix(bx%u.x,bx%u.y,bw%u.x),bw%u.y),"
+            "mix(mix(by%u.w,by%u.z,bw%u.x),mix(by%u.x,by%u.y,bw%u.x),bw%u.y));\n",
+            s, q, q, s, q, q, s, q, q, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s);
+        else rw_put(o, " vec2 bd%u=vec2(0.0);\n", s);
+        rw_put(o, " vec2 u%u=(t%u.xy/(t%u.w!=0.0?t%u.w:1.0)+vec2(subr[%u].x*bd%u.x+subr[%u].w*bd%u.y,subr[%u].y*bd%u.x+subr[%u].z*bd%u.y))*tscale[%u].xy;\n",
+               s, s, s, s, 2 * s, s, 2 * s, s, 2 * s, s, 2 * s, s, s);
+    } else if (p->c.lo == p->c.hi) rw_put(o, " vec2 u%u=vec2(%s);\n", s, p->c.s);
+    else {
+        char n[8]; size_t e = strcspn(p->c.s, ".");   /* its variable: s0.rgb -> s0 */
+        if (e >= sizeof n) { o->bad = 1; return; }
+        memcpy(n, p->c.s, e); n[e] = 0;
+        if (mode == 16) rw_put(o, " vec2 u%u=%s.gb;\n", s, n);
+        else rw_put(o, " vec2 u%u=vec2(%s,%s.r);\n", s, p->a.s, n);
+    }
+    rw_put(o, " vec4 s%u=texture(tex%u,u%u);\n", s, s, s);
+}
 /* Returns the text's length, 0 when it does not fit. flat, cube: the texture slots
  * it samples (cube maps in 4-7), for the bindings. */
 static inline size_t reww_ps_glsl(char *out, size_t cap, const uint32_t key[RESOT_PS_KEY_WORDS], uint32_t *flat, uint32_t *cube)
@@ -155,7 +185,7 @@ static inline size_t reww_ps_glsl(char *out, size_t cap, const uint32_t key[RESO
         "layout(location=0) out vec4 o;\n");
     for (s = 0; s < 4; s++) if (flags >> (RESOT_PS_BOUND + s) & 1) {
         if (flags >> (RESOT_PS_CUBE + s) & 1) { *cube |= 1u << (s + 4); rw_put(o, "layout(binding=%u) uniform samplerCube tex%u;\n", s + 4, s + 4); }
-        else { *flat |= 1u << s; rw_put(o, "layout(binding=%u) uniform sampler2D tex%u;\n", s, s); }
+        else { *flat |= 1u << s; rw_put(o, "layout(binding=%u) uniform sampler2D%s tex%u;\n", s, flags >> (RESOT_PS_DEPTHCMP + s) & 1 ? "Shadow" : "", s); }
         if (flags >> (RESOT_PS_BORDER + s) & 1) clip |= 2;
     }
     if (clip && flags >> REWW_PS_BORDER_UV & 1) rw_put(o, "vec4 guest_border(vec4 x,vec2 uv,vec4 info,vec4 color){"
@@ -169,8 +199,30 @@ static inline size_t reww_ps_glsl(char *out, size_t cap, const uint32_t key[RESO
     for (clip = s = 0; s < 4; s++) {
         uint32_t mode = (sp >> (s * 5)) & 31, bound = flags >> (RESOT_PS_BOUND + s) & 1;
         RwReg x;
+        int dep = bound && s && key[39] && !(flags >> (RESOT_PS_CUBE + s) & 1) && resot_ps_dependent(mode);
         x.c = x.a = rw_const(1);
-        if (bound) {
+        if (dep) {   /* reT2T: coordinates from the stage before (rw_dependent) */
+            rw_dependent(o, s, mode, &Q[7 + s], (flags >> (RESOT_PS_BOUND + s - 1) & 1) && !(flags >> (RESOT_PS_CUBE + s - 1) & 1) && ((sp >> (s * 5 - 5)) & 31) == 1);
+            snprintf(name, sizeof name, "s%u", s);
+            x = rw_reg(name);
+            if (flags >> (RESOT_PS_ALPHA1 + s) & 1) x.a = rw_const(1);
+        } else if (bound && key[39] && resot_ps_dot_table(s, mode)) {
+            /* reT2T: a lamp on a bumpy surface (T2T 000C0600, 000C06BB): the light's brightness from a table, by the angle to the
+             * lamp and to the shine. Stage 1 holds the surface's direction, bytes counted as -1..1 with 128 as zero (dot mapping
+             * 1, "D3D"); the coordinates of stages 2 and 3 hold the other two directions. The game's only settings, 0x110 and
+             * 0x110000: ng_constants tells when there are others. */
+            rw_put(o, " vec3 n3=(vec3(%s)*255.0-128.0)/127.0;\n vec4 s3=texture(tex3,vec2(dot(t2.xyz,n3),dot(t3.xyz,n3))*tscale[3].xy);\n", Q[9].c.s);
+            dep = 1;
+            x = rw_reg("s3");
+            if (flags >> (RESOT_PS_ALPHA1 + 3) & 1) x.a = rw_const(1);
+        } else if (bound && flags >> (RESOT_PS_DEPTHCMP + s) & 1) {
+            /* reT2T: 1 where the light reaches this point: the sampler compares r/q (in the map's 0..65535, subr.x
+             * scales it) with four stored depths and filters the answers. Nothing drawn there (depth 1) or behind the light: lit. */
+            rw_put(o, " vec4 s%u=vec4(t%u.w>0.0?textureLod(tex%u,vec3(t%u.xy/t%u.w*tscale[%u].xy,clamp(t%u.z/t%u.w*subr[%u].x,0.0,0.99999)),0.0):1.0);\n",
+                   s, s, s, s, s, s, s, s, 2 * s);
+            snprintf(name, sizeof name, "s%u", s);
+            x = rw_reg(name);
+        } else if (bound) {
             snprintf(name, sizeof name, "s%u", s);
             if (!(flags >> (RESOT_PS_CUBE + s) & 1) || (flags & (0x11000u << s)))   /* border or shadow, too */
                 rw_put(o, " vec2 u%u=t%u.xy/(t%u.w!=0.0?t%u.w:1.0)*tscale[%u].xy;\n", s, s, s, s, s);
@@ -188,7 +240,8 @@ static inline size_t reww_ps_glsl(char *out, size_t cap, const uint32_t key[RESO
             if (flags >> (RESOT_PS_SHADOW + s) & 1)
                 rw_put(o, " if(!(all(greaterThanEqual(u%u,vec2(0.0)))&&all(lessThanEqual(u%u,vec2(1.0)))))s%u=vec4(0.0);\n", s, s, s);
         }
-        if (mode == 0) { x.c = rw_const(0); x.a = rw_const(1); }
+        if (dep) { }
+        else if (mode == 0) { x.c = rw_const(0); x.a = rw_const(1); }
         else if (mode == 4) {
             snprintf(name, sizeof name, "k%u", s);
             rw_put(o, " vec4 k%u=clamp(t%u,0.0,1.0);\n", s, s);

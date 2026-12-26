@@ -4,8 +4,9 @@
  *   0xFD000000-0xFDFFFFFF  NV2A registers (the lifted Direct3D code): plain
  *                          memory, plus the hardware behaviour D3D's
  *                          handshakes need, below
- *   0xFE800000-0xFE82FFFF  APU registers and voice processor: the APU model
- *                          (apu_core.c), as the trap path did
+ *   0xFE800000-0xFE833FFF  APU registers, voice processor and the effects DSP's
+ *                          X memory: the APU model (apu_core.c), as the trap
+ *                          path did
  *   0xFEC00000-0xFEC00FFF  AC'97: plain memory, and a write completes a
  *                          channel reset at once, as the write trap did
  *                          (DirectSound reads the control byte once, right
@@ -36,7 +37,7 @@ extern MCPXAPUState *g_apu_state;
 extern void xbox_Ac97AfterWrite(void);
 
 #define APU_BASE   0xFE800000u
-#define APU_TRAP   0x00030000u      /* registers and VP; GP/EP DSP memory is RAM */
+#define APU_TRAP   0x00034000u      /* registers, VP, the GP DSP's X memory (apu_dsp.c); the rest of GP/EP is RAM */
 #define AC97_BASE  0xFEC00000u
 #define AC97_BYTES 0x00001000u
 #define NV2A_BASE  0xFD000000u

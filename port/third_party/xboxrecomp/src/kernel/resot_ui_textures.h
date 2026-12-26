@@ -6,6 +6,7 @@
 #include "resot_hd_font.h"
 #include "resot_hd_logo.h"
 #include "resot_switch_icons.h" /* RE-SoT (Switch): Switch button icons */
+#include "resot_switch_pad.h" /* RE-T2T: the Controls screen's pad */
 
 static uint32_t resot_ui_texture_variant(uint32_t w, uint32_t h)
 {
@@ -68,6 +69,9 @@ static uint32_t *resot_ui_texture_pixels(uint32_t *px, uint32_t *w, uint32_t *h,
 #endif
 #ifdef RESOT_SWITCH_ICONS_AVAILABLE
     if (!cube && resot_switch_icons_apply(&px, w, h)) { *hd = 1; return px; }
+#endif
+#ifdef RESOT_SWITCH_PAD_AVAILABLE
+    if (!cube && resot_switch_pad_apply(&px, w, h)) { *hd = 1; return px; } /* RE-T2T */
 #endif
     *hd = !cube && resot_hd_font_match(px, *w, *h);
     if (*hd) {

@@ -21,8 +21,18 @@
 enum { R_ZERO = 0, R_C0 = 1, R_C1 = 2, R_FOG = 3, R_V0 = 4, R_V1 = 5,
        R_T0 = 8, R_R0 = 12, R_R1 = 13, R_SUM = 14, R_EF = 15 };
 
+#if defined(__SWITCH__)
+/* reT2T: the 256 quotients, worked out once: a draw converts up to twenty colours, and each division waited for the last. */
+static float s_unorm8[256];
+__attribute__((constructor)) static void unorm8_fill(void) { for (int i = 0; i < 256; i++) s_unorm8[i] = (float)i / 255.0f; }
+#endif
 void nv2a_rc_unpack(uint32_t c, float o[4])
 {
+#if defined(__SWITCH__)
+    o[0] = s_unorm8[c >> 16 & 0xFF]; o[1] = s_unorm8[c >> 8 & 0xFF];
+    o[2] = s_unorm8[c & 0xFF];       o[3] = s_unorm8[c >> 24];
+    return;
+#endif
     o[0] = (float)((c >> 16) & 0xFF) / 255.0f;
     o[1] = (float)((c >>  8) & 0xFF) / 255.0f;
     o[2] = (float)( c        & 0xFF) / 255.0f;

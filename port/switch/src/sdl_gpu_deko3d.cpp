@@ -104,7 +104,7 @@ struct GpuStats {
         l2_flushes{0}, desc_inval{0}, code_inval{0}, textures_made{0}, samplers_made{0}, upload_kb{0},
         texture_binds{0}, uniform_binds{0}, kickoffs{0}, kickoff_entries{0}, kickoff_max{0}, inflight_waits{0},
         list_splits{0}, early_submits{0};
-    std::atomic<uint32_t> cp_kind[8]{}, cp_open_full{0}, cp_back_to_back{0}, cp_merged{0}, ring_direct{0}, ring_copied{0}, ring_waits{0}; // reWW diag: copy passes by content, opening full barriers
+    std::atomic<uint32_t> cp_kind[8]{}, cp_open_full{0}, cp_back_to_back{0}, cp_merged{0}, ring_direct{0}, ring_copied{0}, ring_waits{0}, ring_kept{0}; // reWW diag: copy passes by content, opening full barriers
     std::atomic<uint64_t> gpu_ns{0}, busy_ns{0}, wait_fence_ns{0}, wait_idle_ns{0}, wait_acquire_ns{0}, wait_split_ns{0};
     std::atomic<uint32_t> gpu_lists{0};
 } g_stats;
@@ -518,6 +518,7 @@ struct SDL_GPUBuffer {
     uint64_t seg_serial[16] = {};
     uint32_t seg_lap[16] = {};
     bool seg_cpu[16] = {};
+    uint64_t seg_read[16] = {};     // the last command buffer that draws from it (RESOT_RingRead)
 };
 
 struct SDL_GPUTransferBuffer {
@@ -619,6 +620,8 @@ struct SDL_GPUCommandBuffer {
     const void* copy_dst[8] = {}; uint32_t copy_ndst = 0;
     const void* copy_src[8] = {}; uint32_t copy_nsrc = 0;   // reWW: copies since the last full barrier
     uint32_t copy_work_since_full = 0;
+    // reT2T: the last texture upload: its texture, the levels and layers written one after another, and `work` right after it
+    const void* up_tex = nullptr; uint64_t up_mask = 0, up_work = 0;
     uint32_t work_at_copy_end = ~0u; // reWW diag: c->work when the last copy pass ended
     uint32_t copy_kinds = 0; // reWW diag: 1 buffer upload, 2 texture upload, 4 texture copy, 8 other
     // Pieces handed to the GPU by SplitList and not known finished, oldest
@@ -683,6 +686,7 @@ unsigned g_dump_burst_index;   // RESOT_FRAME_DUMP_BURST: which frame of the bur
 unsigned g_dump_user_id, g_dump_user_k;   // Minus + L captures: which one, which frame
 extern "C" { SDL_GPUTexture* g_resot_aux_dump_tex; }   // reWW diag: ng_present's glow target, dumped with a frame
 extern "C" volatile int g_resot_dump_request;
+extern "C" { unsigned g_resot_dump_count, g_resot_dump_step, g_resot_dump_id; }   // reT2T: "!shots" (target_hooks.c), Minus + L (input_switch.c: id = the time)
 extern "C" volatile unsigned g_resot_dump_presses;   // input_switch.c
 int g_dummy_image = -1, g_dummy_sampler = -1, g_dummy_cube = -1;
 
@@ -1347,7 +1351,14 @@ SDL_GPUDevice* SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID) {
     g_dump_start = armGetSystemTick();
     if (const char* e = std::getenv("RESOT_FRAME_DUMP"))
         for (const char* p = e; *p;) {
-            g_dump_secs.push_back(unsigned(std::strtoul(p, nullptr, 10)));
+            char* end = nullptr;
+            unsigned at = unsigned(std::strtoul(p, &end, 10));
+            g_dump_secs.push_back(at);
+            // reT2T: "24+2" = 24 and every 2 seconds after it (an env.txt line holds 255 characters)
+            if (end && *end == '+') {
+                unsigned step = unsigned(std::strtoul(end + 1, nullptr, 10));
+                for (int i = 1; step && i < 2000; i++) g_dump_secs.push_back(at + step * unsigned(i));
+            }
             p = std::strchr(p, ',');
             if (!p) break;
             p++;
@@ -1479,6 +1490,12 @@ SDL_GPUSampler* SDL_CreateGPUSampler(SDL_GPUDevice*, const SDL_GPUSamplerCreateI
     s.lodClampMax = ci->max_lod > 0 ? ci->max_lod : 1000.0f;
     s.compareEnable = ci->enable_compare;
     s.compareOp = Compare(ci->compare_op);
+    // reT2T: the one comparing sampler reads the game's shadow map, which asks for a white border: what lies outside the
+    // map is lit. SDL has no border mode, and its nearest one drew the shadow on along the map's edge.
+    if (ci->enable_compare) {
+        for (int i = 0; i < 3; i++) s.wrapMode[i] = DkWrapMode_ClampToBorder;
+        for (int i = 0; i < 4; i++) s.borderColor[i].value_f = 1.0f;
+    }
     s.maxAnisotropy = ci->enable_anisotropy ? std::max(1.0f, ci->max_anisotropy) : 1.0f;
     auto* out = new SDL_GPUSampler();
     out->aniso = uint8_t(std::min(16.0f, s.maxAnisotropy));
@@ -1517,10 +1534,52 @@ SDL_GPUBuffer* SDL_CreateGPUBuffer(SDL_GPUDevice*, const SDL_GPUBufferCreateInfo
 // the GPU L2 is invalidated at each command buffer's start and the caller starts
 // every run on a fresh 256-byte line, so no stale line is ever read.
 // RESOT_HOST_RING=0 = old (GPU copies).
+//
+// 2026-12-26: "last used" was only "last written". The renderer draws a mesh that has not changed again from where an earlier
+// frame left it (its geometry cache), which left no mark here: when the ring started over, the CPU wrote across meshes the frames
+// in flight were still to draw, and a part of a figure was stretched over the whole picture for one frame (save 16_1685, the Prince's
+// waistcloth while the camera is close). RESOT_RingRead marks those draws; a part still being read is filled by the GPU, in
+// order, for that lap. It rarely comes to that: ng_queue_reserve stores such meshes afresh in a lap's last quarter.
+// RESOT_RING_READS=0: as before; RESOT_RING_WATCH=1: counts and names every write over bytes a pending draw reads.
 static bool HostRingOn() {
     static int on = -1;
     if (on < 0) { const char* e = std::getenv("RESOT_HOST_RING"); on = !(e && *e == '0'); }
     return on != 0;
+}
+static bool RingReadsOn() {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RESOT_RING_READS"); on = !(e && *e == '0'); }
+    return on != 0;
+}
+struct RingReadRange { uint64_t serial; const SDL_GPUBuffer* b; uint32_t lo, hi; };
+static RingReadRange g_ring_read[8192];
+static uint32_t g_ring_read_n;
+static bool RingWatchOn() {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RESOT_RING_WATCH"); on = e && *e == '1'; }
+    return on != 0;
+}
+// A draw of this command buffer reads these bytes of the ring.
+extern "C" void RESOT_RingRead(SDL_GPUCommandBuffer* c, SDL_GPUBuffer* b, Uint32 off, Uint32 bytes) {
+    if (!c || !b || !b->host || !bytes || off >= b->size) return;
+    uint32_t seg = (b->size + 15) / 16, last = (off + bytes - 1) / seg;
+    for (uint32_t s = off / seg; s <= last && s < 16; s++) b->seg_read[s] = c->serial;
+    if (RingWatchOn()) g_ring_read[g_ring_read_n++ & 8191u] = {c->serial, b, off, off + bytes};
+}
+static void RingWatch(const SDL_GPUBuffer* b, uint32_t off, uint32_t bytes) {
+    static uint32_t writes, bad, told;
+    uint64_t done, worst = 0; uint32_t n = 0;
+    PollFences();
+    { std::lock_guard<std::recursive_mutex> hold(g_res_lock); done = g_completed; }
+    for (const RingReadRange& r : g_ring_read)
+        if (r.b == b && r.serial > done && r.lo < off + bytes && off < r.hi) { n++; worst = std::max(worst, r.serial); }
+    writes++;
+    if (n) {
+        bad++;
+        if (told++ < 60) Log("[RING] %u bytes at %u (lap %u) written over %u meshes still to be drawn (command buffer %llu, done %llu)",
+                             bytes, off, b->lap, n, (unsigned long long)worst, (unsigned long long)done);
+    }
+    if (writes % 20000 == 0) Log("[RING] %u writes by the CPU, %u of them over meshes still to be drawn", writes, bad);
 }
 extern "C" SDL_GPUBuffer* RESOT_CreateGPUBufferHost(Uint32 size) {
     if (!HostRingOn() || !size) return nullptr;
@@ -1548,12 +1607,19 @@ extern "C" bool RESOT_RingWrite(SDL_GPUCommandBuffer* c, SDL_GPUBuffer* b, Uint3
                 { std::lock_guard<std::recursive_mutex> hold(g_res_lock); done = g_completed; }
                 if (need > done) { g_stats.ring_waits++; QueueIdle("geometry ring reuse"); PollFences(); }
             }
+            if (b->seg_read[s] && b->seg_cpu[s] && RingReadsOn()) {
+                uint64_t done;
+                PollFences();
+                { std::lock_guard<std::recursive_mutex> hold(g_res_lock); done = g_completed; }
+                if (b->seg_read[s] > done) { b->seg_cpu[s] = false; g_stats.ring_kept++; }
+            }
             b->seg_lap[s] = b->lap;
         }
         b->seg_serial[s] = c->serial;
         cpu = cpu && b->seg_cpu[s];
     }
     if (!cpu) { g_stats.ring_copied++; return false; }
+    if (RingWatchOn()) RingWatch(b, off, bytes);
     uint8_t* dst = b->mem.cpu() + off;
     std::memcpy(dst, data, bytes);
     armDCacheFlush(dst, bytes);
@@ -2495,7 +2561,7 @@ static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
     uint32_t dump_w = 0, dump_h = 0;
     unsigned dump_sec = 0;
     // Minus + L (input_switch.c): the next 12 presented frames, for flicker.
-    static unsigned burst_left, burst_id, burst_k;
+    static unsigned burst_left, burst_id, burst_k, burst_skip;
     if (g_resot_dump_request) {
         g_resot_dump_request = 0;
         if (!burst_left) {   // a press during a capture does not restart it
@@ -2505,11 +2571,13 @@ static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
                 const char* e = std::getenv("RESOT_DUMP_BURST_LEN");
                 burst_len = e && std::atoi(e) > 0 ? unsigned(std::atoi(e)) : 12;
             }
-            burst_left = burst_len; burst_id++; burst_k = 0;
-            Log("frame capture %u requested (%u frames)", burst_id, burst_len);
+            burst_left = g_resot_dump_count ? g_resot_dump_count : burst_len; burst_k = burst_skip = 0;
+            burst_id = g_resot_dump_id ? g_resot_dump_id : burst_id + 1; g_resot_dump_id = 0;
+            Log("frame capture %u requested (%u frames)", burst_id, burst_left);
         }
     }
-    if (c->present_slot >= 0 && burst_left) {
+    // reT2T: the test command "!shots N EVERY" takes one frame of EVERY
+    if (c->present_slot >= 0 && burst_left && (g_resot_dump_step < 2 || burst_skip++ % g_resot_dump_step == 0)) {
         SDL_GPUTexture* t = &g_swap_tex[c->present_slot];
         dump_w = t->w; dump_h = t->h; dump_sec = 0;
         g_dump_burst_index = 0;
@@ -2739,9 +2807,9 @@ static bool Submit(SDL_GPUCommandBuffer* c, SDL_GPUFence** out) {
                      g_stats.cp_kind[6].exchange(0) + g_stats.cp_kind[7].exchange(0)) / double(presents),
                     g_stats.cp_open_full.exchange(0) / double(presents), g_stats.cp_back_to_back.exchange(0) / double(presents),
                     g_stats.cp_merged.exchange(0) / double(presents));
-                Log("geometry ring per frame: %.1f written by the CPU, %.1f copied by the GPU; %u waits for the GPU",
+                Log("geometry ring per frame: %.1f written by the CPU, %.1f copied by the GPU; %u waits for the GPU, %u parts still being read when their turn came",
                     g_stats.ring_direct.exchange(0) / double(presents), g_stats.ring_copied.exchange(0) / double(presents),
-                    g_stats.ring_waits.exchange(0));
+                    g_stats.ring_waits.exchange(0), g_stats.ring_kept.exchange(0));
                 {
                     uint32_t k = g_stats.kickoffs.exchange(0);
                     uint64_t ke = g_stats.kickoff_entries.exchange(0);
@@ -3269,9 +3337,9 @@ static void BindTexturesForDraw(SDL_GPUCommandBuffer* c) {
     if (!used || g_dummy_sampler < 0) return;
     DkResHandle desired[32];
     uint32_t lo = 32, hi = 0;
-    for (uint32_t slot = 0; slot < 32 && slot < DK_NUM_TEXTURE_BINDINGS; slot++) {
-        uint32_t bit = 1u << slot;
-        if (!(used & bit)) continue;
+    static_assert(DK_NUM_TEXTURE_BINDINGS >= 32, "one bit a slot");
+    for (uint32_t left = used; left; left &= left - 1) {   // reT2T: the slots in use only, not all 32 at every draw
+        uint32_t slot = uint32_t(__builtin_ctz(left)), bit = 1u << slot;
         bool cube = want_cube & bit;
         bool ok = (c->tex_known & bit) && (cube == bool(c->tex_cube & bit));
         int dummy = cube ? g_dummy_cube : g_dummy_image;
@@ -3610,6 +3678,19 @@ extern "C" void RESOT_UploadHostToGPURing(SDL_GPUCopyPass* pass, const void* dat
     dkCmdBufCopyBuffer(pass->cmd->cb, from, dst->buffer->mem.gpu() + dst->offset, bytes);
 }
 
+// reT2T: a further upload of the same run, after one through RESOT_UploadHostToGPUBuffer: the caller guarantees that no copy of
+// this pass wrote or reads these bytes. Both calls above take a full barrier when the pass has already written to the same buffer
+// (CopyHazard), which was one stop of the whole GPU per new mesh: 500 of them in the frame that starts a level, 50 when a room
+// comes in.
+extern "C" void RESOT_UploadHostToGPUMore(SDL_GPUCopyPass* pass, const void* data, const SDL_GPUBufferRegion* dst) {
+    if (!dst->size || dst->offset >= dst->buffer->size) return;
+    uint32_t bytes = std::min<uint32_t>(dst->size, dst->buffer->size - dst->offset);
+    CopyPrelude(pass, false, nullptr, nullptr); pass->cmd->copy_kinds |= 1;
+    Trace("uploadmore", dst->offset, bytes, dst->buffer->size);
+    DkGpuAddr from = Stage(pass->cmd, static_cast<const uint8_t*>(data), bytes);
+    dkCmdBufCopyBuffer(pass->cmd->cb, from, dst->buffer->mem.gpu() + dst->offset, bytes);
+}
+
 void SDL_UploadToGPUTexture(SDL_GPUCopyPass* pass, const SDL_GPUTextureTransferInfo* src,
                             const SDL_GPUTextureRegion* dst, bool) {
     const SDL_GPUTransferBuffer* tb = src->transfer_buffer;
@@ -3619,7 +3700,14 @@ void SDL_UploadToGPUTexture(SDL_GPUCopyPass* pass, const SDL_GPUTextureTransferI
     uint32_t rows = src->rows_per_layer ? src->rows_per_layer : dst->h;
     if (!dst->w || !dst->h || src->offset >= tb->size) return;
     if (!RegionFits(t, dst->mip_level, dst->layer, dst->x, dst->y, dst->w, dst->h, "upload")) return;
-    CopyPrelude(pass, true, nullptr, t); pass->cmd->copy_kinds |= 2;
+    // reT2T: the next level or face of the texture just uploaded: other bytes, so nothing to wait for (it was a full barrier for
+    // each: CopyHazard goes by texture). The same level twice, or anything recorded in between, is ordered as before.
+    SDL_GPUCommandBuffer* uc = pass->cmd;
+    const uint64_t bit = 1ull << ((dst->mip_level + 12u * dst->layer) & 63u);
+    if (uc->up_tex == t && uc->up_work == uc->work && !(uc->up_mask & bit)) { CopyPrelude(pass, false, nullptr, nullptr); uc->up_mask |= bit; }
+    else { CopyPrelude(pass, true, nullptr, t); uc->up_tex = t; uc->up_mask = bit; }
+    uc->up_work = uc->work;
+    uc->copy_kinds |= 2;
     Trace("uploadtex", dst->w, dst->h, dst->mip_level | (dst->layer << 8), t->w);
     uint32_t bytes = std::min<uint32_t>(pitch * (dst->h - 1) + dst->w * bpp, tb->size - src->offset);
     if (uint32_t bb = BlockBytes(t->format)) {

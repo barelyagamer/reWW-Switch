@@ -87,6 +87,7 @@ typedef struct VshProg {
     uint32_t gpu_words[NV2A_VSH_SLOTS][4];
     uint8_t gpu_inputs[NV2A_VSH_GPU_INPUTS];
     void *memo[VSH_MEMO_SLOTS];
+    uint32_t pass_ready, pass_kind;         /* reT2T: nv2a_vsh_pass_kind */
     uint32_t small_state, small_count;      /* renderer's compact copy (0 = not built) */
     uint32_t small_words[NV2A_VSH_SLOTS * 4];
 } VshProg;
@@ -140,7 +141,7 @@ static void prepare_program(void)
         e->id = s_next_id++;
         if (!s_next_id) s_next_id = 1;
         memcpy(e->words[start], s_program[start], (size_t)n * 16u);
-        e->pos_ready = e->gpu_ready = e->w_ready = 0;
+        e->pos_ready = e->gpu_ready = e->w_ready = e->pass_ready = 0;
         e->small_state = e->small_count = 0;
         memset(e->memo, 0, sizeof e->memo);
         decode_into(e);
@@ -927,6 +928,77 @@ const float *nv2a_vsh_constants(void) { return &s_const[0][0]; }
 #define s_gpu_inputs (s_cur->gpu_inputs)
 #define s_gpu_ninputs (s_cur->gpu_ninputs)
 #define s_gpu_const_count (s_cur->gpu_const_count)
+/* reT2T: Direct3D's own programs for ready-made screen vertices. The three versions differ in where the fog comes from.
+ * They read ten inputs, three of them for outputs nothing here uses (point size, back colours), so they fit no GPU path
+ * and the interpreter worked out what is a handful of copies: position = v0, with 1/w for w, times c[0] plus c[1]; colours from v3 and v4,
+ * texture coordinates from v9 to v12. The game draws its 2D pictures and every letter with them, four vertices at a time:
+ * ~150 draws a frame in play, ~400 in the menu. A program is known by what it computes, not by its words: only MOV, MUL,
+ * ADD and RCP, no constants but c[0] and c[1], and the interpreter's bits for eight sets of arbitrary inputs and
+ * constants. RESOT_SCREEN_COPY=0 leaves them all to the interpreter. */
+void nv2a_vsh_pass_run(uint32_t kind, const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
+{
+    float rw = in[0][3] == 0.0f ? INFINITY : 1.0f / in[0][3];
+    float fog = kind == 1 ? rw : kind == 2 ? in[0][2] : in[4][3];
+#if defined(__aarch64__)
+    float32x4_t p = vmulq_f32(vsetq_lane_f32(rw, vld1q_f32(in[0]), 3), vld1q_f32(s_const[0]));
+    __asm__("" : "+w"(p));                  /* the program multiplies, then adds: never one fused step */
+    vst1q_f32(out->pos, vaddq_f32(p, vld1q_f32(s_const[1])));
+    vst1q_f32(out->fog, vdupq_n_f32(fog));
+#else
+    int i;
+    for (i = 0; i < 4; i++) {
+        volatile float m = (i == 3 ? rw : in[0][i]) * s_const[0][i];
+        out->pos[i] = m + s_const[1][i];
+        out->fog[i] = fog;
+    }
+#endif
+    memcpy(out->d0, in[3], sizeof out->d0);
+    memcpy(out->d1, in[4], sizeof out->d1);
+    memcpy(out->tex, in[9], sizeof out->tex);
+}
+uint32_t nv2a_vsh_pass_kind(void)
+{
+    static int allowed = -1;
+    float keep[2][4], in[NV2A_VSH_INPUTS][4];
+    Nv2aVshOutput a, b;
+    uint32_t slot, kind, t, i, r = 0x2545F491u;
+
+    prepare_program();
+    if (s_cur->pass_ready) return s_cur->pass_kind;
+    s_cur->pass_ready = 1; s_cur->pass_kind = 0;
+    if (allowed < 0) { const char *e = getenv("RESOT_SCREEN_COPY"); allowed = !(e && *e == '0'); }
+    if (!allowed) return 0;
+    for (slot = s_start_slot; ; slot++) {
+        const VshDecoded *d;
+        if (slot >= NV2A_VSH_SLOTS) return 0;
+        d = &s_decoded[slot];
+        if (d->mac > 3 || d->ilu > 2 || d->relative || (d->omask && !d->out_reg && s_cxt_write)) return 0;
+        if (d->constant > 1 && ((d->mac && d->src[0].mux == 3) || (d->mac == 2 && d->src[1].mux == 3) ||
+                                ((d->ilu || d->mac == 3) && d->src[2].mux == 3))) return 0;
+        if (d->final) break;
+    }
+    memcpy(keep, s_const, sizeof keep);
+    for (kind = 3; kind; kind--) {
+        for (t = 0; t < 8; t++) {
+            for (i = 0; i < (NV2A_VSH_INPUTS + 2) * 4; i++) {
+                float f;
+                r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+                f = (float)(int32_t)r * (1.0f / 1048576.0f);
+                if (i < NV2A_VSH_INPUTS * 4) in[i / 4][i & 3] = f; else s_const[i / 4 - NV2A_VSH_INPUTS][i & 3] = f;
+            }
+            if (!nv2a_vsh_run((const float (*)[4])in, &a)) break;
+            nv2a_vsh_pass_run(kind, (const float (*)[4])in, &b);
+            if (memcmp(&a, &b, sizeof a)) break;
+        }
+        if (t == 8) break;
+    }
+    memcpy(s_const, keep, sizeof keep);
+    s_cur->pass_kind = kind;
+    if (kind) fprintf(stderr, "[VSH] program for ready-made screen vertices, %u instructions: copied directly (form %u)\n",
+                      slot - s_start_slot + 1, kind);
+    return kind;
+}
+
 static uint32_t s_last_gpu_const_count = NV2A_VSH_CONSTANTS; /* of the last packed program */
 /* RE-SoT: constants the packed program reads, c[0] .. c[n-1] (all of them
  * when it addresses them relative to a0); the native encoder uploads only

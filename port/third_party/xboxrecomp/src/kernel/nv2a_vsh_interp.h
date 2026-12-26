@@ -59,6 +59,10 @@ int  nv2a_vsh_run_pos(const float in[NV2A_VSH_INPUTS][4], float pos[4]);
  * else *mask = the vertex inputs nv2a_vsh_run_pos_w reads (the others may be unset). */
 int  nv2a_vsh_pos_w_inputs(uint32_t *mask);
 float nv2a_vsh_run_pos_w(const float in[NV2A_VSH_INPUTS][4]);
+/* reT2T: 0, or the form (1 to 3) in which the program that would run now copies ready-made screen vertices; pass_run is
+ * then nv2a_vsh_run for it, reading inputs 0, 3, 4 and 9 to 12 only. */
+uint32_t nv2a_vsh_pass_kind(void);
+void nv2a_vsh_pass_run(uint32_t kind, const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
 /* RE-SoT: constants the packed GPU program reads (see nv2a_vsh_pack_gpu). */
 uint32_t nv2a_vsh_gpu_const_count(void);
 /* RE-SoT: inputs actually read by the current program, cached by generation. */

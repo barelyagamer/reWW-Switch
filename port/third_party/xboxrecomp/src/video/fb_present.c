@@ -161,7 +161,7 @@ static volatile LONG s_render_mode;
 static volatile DWORD s_render_mode_tick;
 int xbox_FramebufferRenderMode(void)
 {
-    return (int)InterlockedCompareExchange(&s_render_mode, 0, 0);
+    return (int)__atomic_load_n(&s_render_mode, __ATOMIC_RELAXED);   /* reT2T: asked at every draw */
 }
 /* RE-SoT: Android touch controls hide their FPS button while this panel
  * occupies the same corner. Read the real state, including keyboard F5. */
@@ -552,7 +552,7 @@ void xbox_SetPostProcessing(int enabled)
 
 int xbox_FramebufferPostProcessing(void)
 {
-    return InterlockedCompareExchange(&s_post_processing, 0, 0) != 0;
+    return __atomic_load_n(&s_post_processing, __ATOMIC_RELAXED) != 0;
 }
 
 void xbox_SetFrameLimit(int fps)

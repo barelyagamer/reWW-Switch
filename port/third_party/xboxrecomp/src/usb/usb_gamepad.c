@@ -477,6 +477,17 @@ static void pad_live_poll(unsigned long t)
     while ((c = fgetc(f)) != EOF) {
         consumed++;
         if (c == '\n' || c == '\r') {
+#if RET2T_RUNTIME || defined(RESOT_SWITCH)
+            /* reT2T test aid: "!..." lines are commands for the game side
+             * (target_hooks.c ret2t_live_command: memory dump, poke, hold). */
+            if (npending && pending[0] == '!') {
+                extern void ret2t_live_command(const char *line);
+                pending[npending] = 0;
+                npending = 0;
+                ret2t_live_command(pending + 1);
+                continue;
+            }
+#endif
             if (npending) {
                 char line[560];
                 /* Several lines in one read go one after another, with a

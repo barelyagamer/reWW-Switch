@@ -564,7 +564,17 @@ class FunctionDetector:
             targets.add(target)
 
         found = 0
+        # reT2T: bytes strictly inside an instruction of a routine accepted
+        # earlier in this pass (targets are visited in ascending order).
+        # The Two Thrones' DSOUND data holds the number 0x0006A8A1, one byte
+        # into the `xorps xmm0, xmm0` of the routine at 0x0006A860, whose own
+        # address is only taken as an immediate too. The byte there (57, push
+        # edi) passes for a prologue, so both were accepted: the real routine
+        # was cut before its pops and its ret, and the last level crashed.
+        inner = set()
         for target in sorted(targets):
+            if target in inner:
+                continue
             # An immediate alone cannot justify splitting an instruction the
             # sweep already decoded. It may be an integer constant that happens
             # to fall in an as-yet unclaimed code gap. Keep the same prologue
@@ -603,10 +613,39 @@ class FunctionDetector:
             self._add_candidate(target, config.CONFIDENCE_IMM_REF,
                                 "imm_ref_target")
             found += 1
+            inner |= self._instruction_interiors(target)
 
         if found:
             print(f"  {found} function address(es) taken as an immediate")
         return found > 0
+
+    def _instruction_interiors(self, start: int, max_insns: int = 4096) -> Set[int]:
+        """Every address inside (not at the start of) an instruction of the
+        body at `start`: straight on to the first ret or jmp that no earlier
+        forward branch of the body jumps over."""
+        inner: Set[int] = set()
+        reach = pos = start
+        while max_insns > 0:
+            data = self.engine.image.read_bytes_at_va(pos, min(max_insns, 256) * 15)
+            if not data:
+                return inner
+            before = pos
+            for insn in self.engine._cs.disasm(data, pos):
+                max_insns -= 1
+                pos = insn.address + insn.size
+                inner.update(range(insn.address + 1, pos))
+                m = insn.mnemonic.lower()
+                if m.startswith("j") and insn.op_str.startswith("0x"):
+                    t = int(insn.op_str, 16)
+                    if start < t < start + 0x10000:
+                        reach = max(reach, t)
+                if (m.startswith("ret") or m in ("jmp", "int3")) and pos > reach:
+                    return inner
+                if max_insns <= 0:
+                    return inner
+            if pos == before:
+                return inner
+        return inner
 
     def _pass_tail_jump_targets(self, sections: List[SectionInfo]) -> bool:
         """

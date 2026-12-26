@@ -18,7 +18,8 @@
 enum { RESOT_PS_BOUND=0, RESOT_PS_CUBE=4, RESOT_PS_ALPHA1=8, RESOT_PS_SHADOW=12, RESOT_PS_BORDER=16,
        RESOT_PS_SUBRECT=20 /* reWW: stage_uv, misc.y bits 4-7 */,
        REWW_PS_ALPHA_ONLY=24 /* reWW: the draw writes alpha alone (reww_ps_glsl.h) */,
-       REWW_PS_BORDER_UV=25 /* reWW: every bordered stage is bordered in u and v, and filtered */ };
+       REWW_PS_BORDER_UV=25 /* reWW: every bordered stage is bordered in u and v, and filtered */,
+       RESOT_PS_DEPTHCMP=26 /* reT2T: stages 0-3 compare with a shadow map (reww_ps_glsl.h alone draws it), misc.y bits 8-11 */ };
 /* reWW: the texture stages whose settings can reach a pixel. A stage the
  * combiners never read (T0-T3 are registers 8-11 of every input byte), or whose
  * mode samples nothing, still carried its border/cube/alpha/rectangle bits into
@@ -28,6 +29,12 @@ enum { RESOT_PS_BOUND=0, RESOT_PS_CUBE=4, RESOT_PS_ALPHA1=8, RESOT_PS_SHADOW=12,
  * stage. Stage 0 with a mode also seeds R0's alpha (Q12.a), which matters only
  * when something reads R0 (register 12, or a mux on its alpha) before a stage has
  * written that alpha. */
+/* reT2T: the texture modes that read their coordinates (15 dependent AR, 16
+ * dependent GB) or a shift of them (6 bump environment) from the stage before. */
+static inline int resot_ps_dependent(uint32_t mode) { return mode==6 || mode==15 || mode==16; }
+/* reT2T: stage 3 in mode 9 looks a table up with two dot products, its own and stage 2's (mode 17), both with the
+ * direction in stage 1's texture (reww_ps_glsl.h). Stage 2 itself then reads as nothing. */
+static inline int resot_ps_dot_table(uint32_t stage, uint32_t mode) { return stage==3 && mode==9; }
 static inline void resot_ps_drop_unread(uint32_t key[RESOT_PS_KEY_WORDS])
 {
     uint32_t stages=key[32]&255, program=key[33], read=0, keep=0, i, s;
@@ -49,14 +56,17 @@ static inline void resot_ps_drop_unread(uint32_t key[RESOT_PS_KEY_WORDS])
             if(seed) read|=1;
         }
     }
+    if(key[39] && (read>>3)&1 && resot_ps_dot_table(3,(program>>15)&31)) read|=1u<<1;
+    if(key[39]) for(s=3;s>0;s--) /* reT2T: read by a stage that is read */
+        if((read>>s)&1 && resot_ps_dependent((program>>(s*5))&31)) read|=1u<<(s-1);
     for(s=0;s<4;s++) {
         uint32_t mode=(program>>(s*5))&31;
         if(!((read>>s)&1)) { if(mode!=5) program&=~(31u<<(s*5)); }
-        else if(!key[39] || (mode>=1 && mode<=3)) {
-            keep|=0x111111u<<s;
+        else if(!key[39] || (mode>=1 && mode<=3) || (s && resot_ps_dependent(mode))) {
+            keep|=((key[RESOT_PS_FLAGS]>>(RESOT_PS_DEPTHCMP+s))&1 ? 1u|1u<<RESOT_PS_DEPTHCMP : 0x111111u)<<s; /* reT2T: a comparison has no border */
             /* 2D, 3D and cube modes are one case of stage_tex (a cube has its own flag) */
             if(mode>=1 && mode<=3) program=(program&~(31u<<(s*5)))|1u<<(s*5);
-        }
+        } else if(resot_ps_dot_table(s,mode)) keep|=(1u<<RESOT_PS_BOUND|1u<<RESOT_PS_ALPHA1)<<s;
     }
     /* one stage that does not choose by a bit: the control word's flags say nothing */
     if(stages==1 && !(((key[2]>>12)|(key[3]>>12))&4)) key[32]&=255;
@@ -100,6 +110,7 @@ static inline void resot_ps_key(uint32_t key[RESOT_PS_KEY_WORDS], const void *co
     flags|=(pc[134]&15)<<RESOT_PS_ALPHA1; /* misc.z */
     flags|=(pc[133]&15)<<RESOT_PS_SHADOW; /* misc.y */
     flags|=((pc[133]>>4)&15)<<RESOT_PS_SUBRECT; /* reWW: misc.y bits 4-7 */
+    flags|=((pc[133]>>8)&15)<<RESOT_PS_DEPTHCMP; /* reT2T */
     key[RESOT_PS_FLAGS]=flags;
     resot_ps_canonical(key);
 }

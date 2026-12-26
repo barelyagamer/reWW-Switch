@@ -220,8 +220,16 @@ static void *log_flush_main(void *unused)
         svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4);
         if (prio < 0x3F) svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)(prio + 1));
     }
-    for (;;) {
+    for (unsigned n = 0;; n++) {
         svcSleepThread(250000000ll);
+        if (n % 240u == 0) {   /* once a minute: the time of day, to find the moment of a picture or a report in the log */
+            time_t now = time(NULL);
+            struct tm tm;
+            localtime_r(&now, &tm);
+            extern uint32_t xbox_ContiguousAllocatedBytes(void);
+            fprintf(stderr, "[TIME] %04d-%02d-%02d %02d:%02d:%02d; the game's 64 MB window: at most %u KB used so far\n", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                    tm.tm_hour, tm.tm_min, tm.tm_sec, (unsigned)(xbox_ContiguousAllocatedBytes() >> 10));
+        }
         fflush(stderr);   /* into the ring: a memcpy under the stream lock */
         fflush(stdout);
         resot_log_sync();
@@ -794,12 +802,14 @@ static void sample_all_threads(void)
             int len = snprintf(line, sizeof line, "[SAMPLE] thread %u (%s): PC 0x%llX LR 0x%llX stack:",
                                i, g_resot_thread_kind[i], (unsigned long long)ctx.pc.x,
                                (unsigned long long)ctx.lr);
-            if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, ctx.lr)) && mi.perm == Perm_Rx) {
+            /* reT2T: a thread inside a system call shows no LR in Ryujinx: our own text then */
+            if ((R_SUCCEEDED(svcQueryMemory(&mi, &pi, ctx.lr)) && mi.perm == Perm_Rx) ||
+                (R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)(uintptr_t)&sample_one_thread)) && mi.perm == Perm_Rx)) {
                 const u64 *sp = (const u64 *)(uintptr_t)ctx.sp;
                 int shown = 0;
                 for (int k = 0; k < 512 && shown < 14; k++) {
                     MemoryInfo si;
-                    if (k % 64 == 0 && (R_FAILED(svcQueryMemory(&si, &pi, (u64)(uintptr_t)(sp + k))) ||
+                    if ((k == 0 || !((uintptr_t)(sp + k) & 0xFFFu)) && (R_FAILED(svcQueryMemory(&si, &pi, (u64)(uintptr_t)(sp + k))) ||
                                         !(si.perm & Perm_R))) break;
                     u64 v = sp[k];
                     if (v >= mi.addr && v < mi.addr + mi.size) {
@@ -937,6 +947,7 @@ extern void resot_nx_gpu_quiesce(void);
 static void quit(int code)
 {
     fprintf(stderr, "[EXIT] closing cleanly (code %d)\n", code);
+    { extern void resot_filler_wait(void); resot_filler_wait(); }
     xa2_shutdown();
     resot_nx_gpu_quiesce();
     fflush(stderr);
@@ -1019,6 +1030,8 @@ int main(int argc, char **argv)
         }
     }
 
+    { extern const char *resot_code_blocks_status(void); fprintf(stderr, "%s\n", resot_code_blocks_status()); }
+
     /* sdmc:/switch/reWW/env.txt: KEY=VALUE lines set before the defaults,
      * so experiments (a renderer off, audio off, a trace on) need no rebuild:
      * the file is edited on the SD card. '#' starts a comment. */
@@ -1040,6 +1053,15 @@ int main(int argc, char **argv)
             fprintf(stderr, "[BOOT] env.txt: %s=%s\n", line, eq + 1);
         }
         if (env) fclose(env);
+    }
+
+    {   /* Holding the Capture button saves the last 30 seconds as a video. Started through most games that works by itself (the first console run, 25 Dec 2026: nine
+         * videos). RESOT_VIDEO=1 asks for it where the host game leaves it to the program; the system then keeps the videos in 96 MB of our memory. */
+        const char *e = getenv("RESOT_VIDEO");
+        if (e && *e == '1') {
+            Result rc = appletInitializeGamePlayRecording();
+            fprintf(stderr, "[BOOT] videos with the Capture button: %s (%X)\n", R_SUCCEEDED(rc) ? "on" : "not available", rc);
+        }
     }
 
     {
@@ -1155,6 +1177,7 @@ int main(int argc, char **argv)
                     static long last_kicks = -1;
                     static int armed = 1, stalls;
                     long kicks = xbox_Nv2aKickTotal();
+                    { extern void resot_code_blocks_ok(void); if (kicks > 200) resot_code_blocks_ok(); }   /* the game draws */
                     if (kicks != last_kicks) armed = 1;
                     else if (armed && kicks > 2000 && stalls < 3) {
                         armed = 0; stalls++;
@@ -1193,13 +1216,15 @@ int main(int argc, char **argv)
              * loading screens before the stutters that mattered. 600 in all. */
             {
                 static const unsigned at_ms[5] = {50, 120, 250, 500, 900};
-                uint64_t ms = flip ? armTicksToNs(now - flip) / 1000000ull : 0;
+                uint64_t ms = flip && now > flip ? armTicksToNs(now - flip) / 1000000ull : 0;   /* a flip on the other core after "now" was read is not a long frame */
                 if (flip && per_spike < 5 && ms >= at_ms[per_spike] && total < 600) {
                     per_spike++; total++;
                     fprintf(stderr, "[SPIKE-SAMPLE] frame running %llu ms:\n", (unsigned long long)ms);
                     sample_game_thread();
                     sample_one_thread(1);   /* the NV2A executor (nv2a-ack) */
-                    if (per_spike == 3 && total < 400) sample_all_threads();
+                    static int all_first = -1;   /* reT2T: RESOT_SPIKE_ALL=1: every thread at the first sample too (loading films) */
+                    if (all_first < 0) { const char *e = getenv("RESOT_SPIKE_ALL"); all_first = e && *e == '1'; }
+                    if ((per_spike == 3 || (all_first && per_spike == 1)) && total < 400) sample_all_threads();
                 }
             }
         }

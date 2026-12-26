@@ -153,6 +153,7 @@ endif()
 set(HOST_SOURCES
     ${HOST}/src/main_switch.c
     ${HOST}/src/memory_switch.c
+    ${HOST}/src/code_blocks_switch.cpp   # the program's code and data on 2 MB pages (from renut_nx_ultimate_base)
     ${HOST}/src/mmio_switch.S
     ${HOST}/src/apu_probe_switch.c
     ${HOST}/src/mmio_direct.c
@@ -307,6 +308,14 @@ static inline uint32_t resot_fold_va(uint32_t a)
 extern const uintptr_t g_xbox_mem_base_ro;
 #endif
 #define XBOX_PTR(addr) ((uintptr_t)resot_fold_va((uint32_t)(addr)) + g_xbox_mem_base_ro)" RECOMP_TYPES "${RECOMP_TYPES}")
+# reT2T: indirect calls in a dozen instructions (compat/icall_short.h), in all three variants of the header.
+option(RESOT_ICALL_SHORT "short indirect calls in the lifted code" ON)
+set(ICALL_SHORT "")
+if(RESOT_ICALL_SHORT)
+    set(ICALL_SHORT "\n#include \"${HOST}/compat/icall_short.h\"\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${HOST}/compat/icall_short.h")
+endif()
+string(APPEND RECOMP_TYPES "${ICALL_SHORT}")
 file(WRITE "${GENHDR}/recomp_types.h" "${RECOMP_TYPES}")
 # Both variants read the base through g_xbox_mem_base_ro, declared const here
 # (defined writable in xbox_memory_layout.c, set once before any lifted code
@@ -319,6 +328,7 @@ string(REPLACE "${XBOX_PTR_LINE}" "#ifdef RESOT_REGS_PINNED
 extern const uintptr_t g_xbox_mem_base_ro;
 #endif
 #define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + g_xbox_mem_base_ro)" RECOMP_TYPES_PLAIN "${RECOMP_TYPES_PLAIN}")
+string(APPEND RECOMP_TYPES_PLAIN "${ICALL_SHORT}")
 configure_file("${GAME_DIR}/gen/recomp_funcs.h" "${GENHDR}/recomp_funcs.h" COPYONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GAME_DIR}/gen/recomp_types.h")
 # Force-included first: the include guards make each file's own
@@ -409,7 +419,9 @@ set(RESOT_HLE_RENAMES "xdk/xdk_0002.c:sub_00480326" "xdk/xdk_0002.c:sub_00480280
 # the same guest memory and registers as the lifted body and to touch no register the body
 # does not touch, so callers keep syncing only that body's set. tools/rename_def.py renames
 # the definition alone: calls from the same file reach the native routine too.
-set(RESOT_NATIVE_RENAMES "xdk/libc/libc_0003.c:sub_004893DE" "xdk/libc/libc_0003.c:sub_00489527" "sound/sound_0002.c:sub_000DE040" "unsorted/unsorted_0003.c:sub_000585F0" "unsorted/unsorted_0010.c:sub_003A3F70" "unsorted/unsorted_0006.c:sub_000A65D0" "xdk/libc/libc_0003.c:sub_004894DC" "xdk/libc/libc_0003.c:sub_00489A33" "xdk/libc/libc_0003.c:sub_0048929F" "unsorted/unsorted_0007.c:sub_000B4240" "unsorted/unsorted_0003.c:sub_0005F890" "sound/sound_0000.c:sub_000BF750" "_ext/d3d8_0000.c:sub_00490360" "_ext/d3d8_0000.c:sub_00490510" "unsorted/unsorted_0010.c:sub_003A7B50" "sound/sound_0002.c:sub_000DDBE0" "main/main_0004.c:sub_0004E280" "main/main_0004.c:sub_00048B20" "sound/sound_0002.c:sub_000DE7F0")
+set(RESOT_NATIVE_RENAMES "xdk/libc/libc_0003.c:sub_004893DE" "xdk/libc/libc_0003.c:sub_00489527" "sound/sound_0002.c:sub_000DE040" "unsorted/unsorted_0003.c:sub_000585F0" "unsorted/unsorted_0010.c:sub_003A3F70" "unsorted/unsorted_0006.c:sub_000A65D0" "xdk/libc/libc_0003.c:sub_004894DC" "xdk/libc/libc_0003.c:sub_00489A33" "xdk/libc/libc_0003.c:sub_0048929F" "unsorted/unsorted_0007.c:sub_000B4240" "unsorted/unsorted_0003.c:sub_0005F890" "sound/sound_0000.c:sub_000BF750" "_ext/d3d8_0000.c:sub_00490360" "_ext/d3d8_0000.c:sub_00490510" "unsorted/unsorted_0010.c:sub_003A7B50" "sound/sound_0002.c:sub_000DDBE0" "main/main_0004.c:sub_0004E280" "main/main_0004.c:sub_00048B20" "sound/sound_0002.c:sub_000DE7F0"
+    # from The Two Thrones' port (2026-12-26): float to integer, a sprite's fade; the sprite buffers and the glow's limits (target_hooks.c)
+    "xdk/xdk_0002.c:sub_0047F548" "unsorted/unsorted_0016.c:sub_0045B770" "sound/sound_0000.c:sub_000C67A0" "sound/sound_0001.c:sub_000D1B90")
 # reWW (2026-12-14): native routines in the MMIO-rewritten Direct3D copy
 # (localized/_ext/<file>), source/xbox-retail/target_hooks.c.
 set(RESOT_HLE_EXT_RENAMES "d3d8_0000.c:sub_00492330" "d3d8_0001.c:sub_0049AD90" "d3d8_0000.c:sub_00493F80")
@@ -728,8 +740,24 @@ if(RESOT_PGO)
     message(STATUS "reSOT: PGO ${RESOT_PGO} (${RESOT_PGO_DIR})")
 endif()
 
+# reT2T diagnosis: the memory accesses of the drawing code and of the title thread's Direct3D hooks (src/memtrace_switch.c).
+option(RESOT_MEMTRACE "diagnostic: record the drawing code's memory accesses" OFF)
+if(RESOT_MEMTRACE)
+    target_sources(resot_host_check PRIVATE "${HOST}/src/memtrace_switch.c")
+    set_property(SOURCE "${HOST}/src/memtrace_switch.c" TARGET_DIRECTORY resot_host_check APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+    set_property(SOURCE "${RT}/kernel/nv2a_pb_scan.c" "${RT}/kernel/nv2a_pb_exec.c" "${RT}/kernel/nv2a_vsh_interp.c"
+                 "${HOST}/src/sdl_gpu_deko3d.cpp" "${GAME_DIR}/direct_hooks.c" "${GAME_DIR}/native_math.c"
+                 TARGET_DIRECTORY resot_host_check APPEND PROPERTY COMPILE_OPTIONS
+                 -fsanitize=thread -fno-lto -g "-include${HOST}/compat/memtrace_pre.h")
+    target_link_options(reWW PRIVATE "-Wl,--wrap=memcmp" "-Wl,--wrap=memcpy" "-Wl,--wrap=memmove" "-Wl,--wrap=memset")
+    option(RESOT_MEMTRACE_ALL "diagnostic: the lifted code's memory accesses too" OFF)
+    if(RESOT_MEMTRACE_ALL)
+        set_property(SOURCE ${GEN_SOURCES} "${GAME_DIR}/target_hooks.c" APPEND PROPERTY COMPILE_OPTIONS -fsanitize=thread -O1 -g1 "-include${HOST}/compat/memtrace_pre.h")
+    endif()
+endif()
+
 nx_generate_nacp(OUTPUT "${CMAKE_BINARY_DIR}/reWW.nacp"
-    NAME "Warrior Within" AUTHOR "Barely A Gamer (port), based on reWW by FulGerNet" VERSION "0.1")
+    NAME "Warrior Within" AUTHOR "Barely A Gamer (port), based on reWW by FulGerNet" VERSION "2.0")
 if(EXISTS "${HOST}/icon.jpg")
     nx_create_nro(reWW NACP "${CMAKE_BINARY_DIR}/reWW.nacp" ICON "${HOST}/icon.jpg")
 else()

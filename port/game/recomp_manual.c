@@ -169,7 +169,6 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
      * returns to consumers 0x00095BE0/0x00095E80. Deferring that update until
      * another scheduler lock acquisition starved menu/gameplay music.
      * Restoring the original callback was heard on Windows (2026-10-22). */
-
     if (s_trace_count < 0)
         trace_init();
     for (i = 0; i < s_trace_count; i++)
@@ -193,6 +192,23 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
  */
 void recomp_icall_fail_log(uint32_t va)
 {
+#ifdef __SWITCH__
+    /* The log is written by a thread of its own and loses its last lines in a crash, and a lost callback often IS the crash:
+     * name each address once on the debugger channel too. */
+    {
+        static uint32_t told[64];
+        static int n;
+        extern uint32_t svcOutputDebugString(const char *str, uint64_t size);
+        int k;
+        for (k = 0; k < n && told[k] != va; k++) {}
+        if (k == n && n < 64) {
+            char line[64];
+            int len = snprintf(line, sizeof line, "[ICALL] no routine at %08X", va);
+            told[n++] = va;
+            svcOutputDebugString(line, (uint64_t)len);
+        }
+    }
+#endif
     fprintf(stderr, "[ICALL] Failed to resolve VA 0x%08X (total calls: %llu)\n",
             va, (unsigned long long)g_icall_count);
 
@@ -326,24 +342,47 @@ void recomp_unimpl(const char *text, uint32_t va)
  * (recomp_dispatch.c only). RESOT_LOOKUP_MEMO=0: always the search. */
 recomp_func_t recomp_lookup_search(uint32_t xbox_va);
 #define LOOKUP_MEMO 4096
-static uint64_t s_lookup_memo[LOOKUP_MEMO];
-static void lookup_anchor(void) {}
-recomp_func_t recomp_lookup(uint32_t xbox_va)
+/* reT2T/reWW: also read by the lifted code itself (port/switch/compat/icall_short.h), and offsets count from the memo's own address, so
+ * a call needs one address, not two. Entry 0 starts with an address nobody asks for: guest address 0 falls on it and must not match. */
+uint64_t g_resot_icall_memo[LOOKUP_MEMO] = { 0xFFFFFFFFu };
+#define s_lookup_memo g_resot_icall_memo
+#define lookup_anchor g_resot_icall_memo
+static void lookup_keep(uint32_t va, recomp_func_t fn)
 {
     static int on = -1;
+    const intptr_t d = (intptr_t)fn - (intptr_t)lookup_anchor;
+    if (__builtin_expect(on < 0, 0)) { const char *v = getenv("RESOT_LOOKUP_MEMO"); on = !(v && *v == '0') && !getenv("RESOT_TRACE_ICALLS"); }
+    if (on && d == (intptr_t)(int32_t)d)
+        __atomic_store_n(&s_lookup_memo[(va * 0x9E3779B1u) >> 20], ((uint64_t)(uint32_t)(int32_t)d << 32) | va, __ATOMIC_RELAXED);
+}
+#if defined(__SWITCH__)
+extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
+extern recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
+extern recomp_func_t resot_kernel_direct(uint32_t xbox_va);     /* kernel_bridge.c: calls that need no dispatcher */
+/* A target the memo does not hold: RECOMP_ICALL's own order. 0: nothing there, and the log says so. */
+__attribute__((noinline)) recomp_func_t resot_icall_find(uint32_t va)
+{
+    recomp_func_t fn;
+    if (va < 0xFE000000u && g_xbox_code_hi && !(va >= g_xbox_code_lo && va < g_xbox_code_hi)) { recomp_icall_not_code_log(va); return 0; }
+    fn = recomp_lookup_manual(va);
+    if (fn) return fn;
+    fn = va < 0xFE000000u ? recomp_lookup_search(va) : resot_kernel_direct(va);
+    if (fn) { lookup_keep(va, fn); return fn; }
+    fn = recomp_lookup_kernel(va);
+    if (!fn) recomp_icall_fail_log(va);
+    return fn;
+}
+#endif
+recomp_func_t recomp_lookup(uint32_t xbox_va)
+{
     uint32_t h = (xbox_va * 0x9E3779B1u) >> 20;
     uint64_t e;
     recomp_func_t fn;
-    intptr_t d;
-    if (__builtin_expect(on < 0, 0)) { const char *v = getenv("RESOT_LOOKUP_MEMO"); on = !(v && *v == '0'); }
+    if (xbox_va >= 0xFE000000u) return 0;       /* a kernel routine: recomp_lookup_kernel's (its short ones may be in the memo) */
     e = __atomic_load_n(&s_lookup_memo[h], __ATOMIC_RELAXED);
     if ((uint32_t)e == xbox_va && xbox_va)
         return (recomp_func_t)((intptr_t)lookup_anchor + (int32_t)(uint32_t)(e >> 32));
     fn = recomp_lookup_search(xbox_va);
-    if (fn && on) {
-        d = (intptr_t)fn - (intptr_t)lookup_anchor;
-        if (d == (intptr_t)(int32_t)d)
-            __atomic_store_n(&s_lookup_memo[h], ((uint64_t)(uint32_t)(int32_t)d << 32) | xbox_va, __ATOMIC_RELAXED);
-    }
+    if (fn) lookup_keep(xbox_va, fn);
     return fn;
 }

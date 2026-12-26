@@ -70,6 +70,7 @@ typedef struct {
     int ram_stale; /* RE-SoT: RAM alias validity is independent of the displayed GPU image. */
     int clear_pending; /* RE-SoT: a full clear waiting for the next pass's load op (ng_clear). */
     SDL_FColor clear_color;
+    int zonly; /* reT2T: stands in for "no colour target" (ng_shadows_on) */
 } NgSurface;
 #if defined(REWW_RUNTIME) && REWW_RUNTIME
 static uint64_t s_ng_feedback_draw; /* RE-WW: one snapshot per surface and draw. */
@@ -132,6 +133,7 @@ typedef struct {
     uint32_t clear_mask; /* RE-SoT: bit 0 depth, bit 1 stencil, as ng_clear's param. */
     float clear_depth;
     Uint8 clear_stencil;
+    int sampled; /* reT2T: a shadow map, which draws read (ng_shadow_map) */
 } NgDepth;
 /* RE-SoT: a visibility method in guest order: applied before draw number
  * `draw` of the queue, so its draws can share a render pass. */
@@ -148,6 +150,7 @@ typedef struct {
     int hd; /* RE-SoT: the HD menu font in place of the guest sheet (resot_hd_font.h). */
     uint32_t bc, bc_levels; /* RE-SoT (run 37): a compressed image (ng_texture_bc): its format, levels */
     int blank; /* reWW: decoded plain white by format (hw_decode_texture): content never matters */
+    uint32_t bytes; /* reT2T: of the content last hashed in full (ng_texture_ahead) */
 } NgTexture;
 /* RE-SoT: stable, collision-checked program entries. Workers only read the
  * immutable source/key; shader publication is protected by each entry's lock.
@@ -163,6 +166,7 @@ typedef struct NgTranslatedVertex {
 #if defined(__SWITCH__)
     uint64_t word_key; /* reWW: source-cache key of the program's words (ng_vs_word_key) */
 #endif
+    uint32_t dense; uint8_t map[NV2A_VSH_CONSTANTS]; /* reT2T: the constants it reads (ng_dense_on); 0: laid out as the registers are */
 } NgTranslatedVertex;
 typedef struct NgTranslatedFragment {
     struct NgTranslatedFragment *next;
@@ -185,6 +189,7 @@ typedef struct {
      * the vertex (11 bits) | format << 11 (12 bits, sdl_gpu_deko3d.cpp's
      * VertexFormat 0x10000 form) | stream << 23. */
     uint32_t raw_streams, raw_stride[4], raw_attr[8];
+    uint32_t stencil, stencil_masks; /* reT2T: 0 = off, else 1 | func << 1 | fail << 4 | depth fail << 8 | pass << 12; function mask | write mask << 8 */
 } NgPipelineKey;
 _Static_assert(sizeof(HwVertex) == 128, "Native vertex ring alignment requires 128-byte HwVertex"); /* RE-SoT: compact pitches divide this alignment. */
 typedef struct NgPipeline {
@@ -212,10 +217,10 @@ typedef struct {
     SDL_GPUTexture *color,*depth;
     SDL_GPUTextureSamplerBinding textures[8];
     NgVsConst vc;
-    HwPsConst pc;
     SDL_GPUViewport vp;
     SDL_Rect sc;
     SDL_FColor blend;
+    uint32_t stencil_ref; /* reT2T */
     uint32_t offset,count;
     uint32_t reused_geometry; /* RE-SoT: offsets already refer to the current GPU ring generation. */
     uint32_t resident; /* RE-SoT: the offsets are in the resident buffers (nv2a_direct.h). */
@@ -223,9 +228,16 @@ typedef struct {
      * and the constant/program snapshots (s_ng.cpool/ppool) they run with. */
     uint32_t first_index,index_count,cslot,pslot,pcount;
     uint32_t cbytes; /* RE-SoT: constant bytes a translated program reads */
+    uint32_t cdense; /* reT2T: the snapshot holds the constants of key.translated_vs->map alone, this many */
     uint32_t raw_off[4]; /* RE-SoT (run 32): raw vertex streams' places in the queued vertices */
+    uint32_t reused_bytes; /* reWW: a mesh drawn again from the ring: its vertices' bytes there (RESOT_RingRead) */
     double pixel_scale; /* RE-SoT: guest pixel count normalization. */
+    /* reT2T: the fragment constants (800 bytes) are kept once for neighbours that share them: fslot is their place in the queue's
+     * fpool. pc points at them only while the draw is being made (ng_pc_begin, ng_pc_keep). */
+    uint32_t fslot;
+    HwPsConst *pc;
 } NgDraw;
+#define NG_PSLOT_OWN 0xFFFFFFFFu /* reT2T: a translated program carries its words (NgTranslatedVertex): no snapshot of them */
 static void ng_flush_draws(void);
 static void ng_resident_init(void);
 static void ng_resident_flush(void);
@@ -239,6 +251,11 @@ static void ng_resident_flush(void);
 #define NG_RES_IB_BYTES (16u<<20)
 #endif
 #define NG_RES_UPLOADS 1024
+/* reT2T: the store is filled in a circle of parts. Until now it was one piece: full, about every 90 s in a tour of the game, it started again
+ * from nothing, and the next frame made and sent up every mesh of the scene (300 to 500 of them, 4 to 7 MB). Now only the meshes in the part
+ * that is written next are lost, and those still drawn move to the front before that, a few a frame (ng_res_renew).
+ * RESOT_RES_PARTS=1: one piece, as before; RESOT_RES_MB=<n>: size of the vertex store, for tests. */
+#define NG_RES_PARTS 8u
 typedef struct { uint32_t staged,vertex_offset,vertex_bytes,index_offset,index_bytes; } NgResidentUpload;
 static uint16_t ng_resident_iout[NV_MAX_INDICES*3]; /* a strip's triangles */
 static struct {
@@ -309,7 +326,6 @@ static struct {
     /* RE-SoT: uniform data persists for the rest of a command buffer; the
      * last pushed copies skip identical pushes. Cleared at each submission. */
     NgVsConst last_vc;
-    HwPsConst last_pc;
     int vc_valid, pc_valid;
     /* RE-SoT: overlay and F5/F6 panel images, kept while their size holds. */
     SDL_GPUTexture *overlay, *panel, *label, *lines; /* RE-SoT: label: the F8 mode's name; lines: its volumes. */
@@ -326,13 +342,18 @@ static struct {
     uint32_t index_offset, queued_index_bytes;
     float (*cpool)[NV2A_VSH_CONSTANTS][4];
     uint32_t (*ppool)[NV2A_VSH_SLOTS][4];
-    uint32_t ccount, pcount, c_gen, p_gen;
+    uint64_t res_print; /* reT2T: ng_resident_print of the draw being stored */
+    uint32_t ccount, pcount, c_gen, p_gen; /* reT2T: ccount and cslot count constants (16 bytes), not snapshots of all 192 */
+    uint32_t c_at; const NgTranslatedVertex *c_dense; /* reT2T: where the newest snapshot starts, and whose constants it holds (NULL: c[0] on) */
+    int last_cfull;
     uint32_t p_small; /* RE-SoT: original and remapped programs cannot share a snapshot. */
+    HwPsConst *fpool; uint32_t fcount; int last_fslot; /* reT2T: NgDraw.fslot */
     int last_cslot, last_pslot, gpu_vsh;
     uint32_t last_clen; /* RE-SoT: bytes pushed for last_cslot */
     uint32_t cpool_len; /* RE-SoT (run 35): bytes valid in the newest constants snapshot */
     ResotGeometryCache geometry; /* RE-SoT: bounded exact source snapshots. */
     uint32_t geometry_generation;
+    uint32_t geometry_late; /* reWW: this lap of the ring is in its last quarter (ng_queue_reserve) */
     int geometry_enabled;
     uint32_t boot_trace; /* RE-SoT: first-frame Mali checkpoints, never per-frame logging. */
     int texture_probe; /* RE-SoT: automatic Adreno 640 diagnostic, bounded per format. */
@@ -340,6 +361,7 @@ static struct {
     SDL_GPUBuffer *res_vertices,*res_indices; /* RE-SoT: nv2a_direct.h */
     SDL_GPUTransferBuffer *res_transfer;
     uint32_t res_transfer_size,res_generation,res_vertex_used,res_index_used;
+    uint32_t res_parts,res_vpart,res_ipart; /* reT2T: parts of the store and their sizes; part = res_generation % res_parts */
     uint8_t *res_upload;
     uint32_t res_upload_bytes,res_upload_cap,res_upload_count;
     NgResidentUpload res_uploads[NG_RES_UPLOADS];
@@ -386,6 +408,7 @@ typedef struct {
     uint8_t *queued_vertices, *queued_indices;
     float (*cpool)[NV2A_VSH_CONSTANTS][4];
     uint32_t (*ppool)[NV2A_VSH_SLOTS][4];
+    HwPsConst *fpool;
     NgVisEvent *vis_events;
     uint32_t queued_count, queued_bytes, queued_index_bytes, vis_event_count, vertex_offset, index_offset;
     int resident;               /* a flush: the waiting resident uploads go first */
@@ -729,6 +752,7 @@ static uint32_t ng_program_bucket(const uint32_t *words,uint32_t count)
  * them, at every draw). Same words out; RESOT_PS_KEY_CHECK=1 verifies. */
 static NgTranslatedFragment *s_ng_spec_last;
 static uint32_t s_ng_spec_last_key[RESOT_PS_KEY_WORDS]; /* before resot_ps_drop_unread */
+static struct { uint32_t key[RESOT_PS_KEY_WORDS]; NgTranslatedFragment *entry; } s_ng_spec_known[256]; /* reT2T: the same, by the key's checksum */
 static inline void ng_ps_key_fast(uint32_t key[RESOT_PS_KEY_WORDS], const HwPsConst *pc)
 {
     uint32_t i, s, flags = 0, stages, program, clip = 0, uv = 1;
@@ -750,6 +774,7 @@ static inline void ng_ps_key_fast(uint32_t key[RESOT_PS_KEY_WORDS], const HwPsCo
     flags |= (pc->misc[2] & 15) << RESOT_PS_ALPHA1;
     flags |= (pc->misc[1] & 15) << RESOT_PS_SHADOW;
     flags |= ((pc->misc[1] >> 4) & 15) << RESOT_PS_SUBRECT; /* reWW: stage_uv */
+    flags |= ((pc->misc[1] >> 8) & 15) << RESOT_PS_DEPTHCMP; /* reT2T */
     key[RESOT_PS_FLAGS] = flags;
     /* resot_ps_canonical, inline */
     stages = key[32] & 255; program = key[33];
@@ -801,6 +826,16 @@ static NgTranslatedFragment *ng_specialized_ps_for(const HwPsConst *pc, uint32_t
     /* reWW (perf): consecutive draws mostly share one combiner state; the
      * previous answer is reused without hashing or walking the bucket. */
     if(s_ng_spec_last && !memcmp(key,s_ng_spec_last_key,sizeof key)) return s_ng_spec_last;
+#if defined(__SWITCH__)
+    /* reT2T: ~420 changes of state a frame come back to a few dozen states: known by the key as it came in (compared in full), without
+     * dropping its unread settings and hashing it word by word again */
+    uint32_t place=0; { uint64_t v; for(uint32_t i=0;i+2<=RESOT_PS_KEY_WORDS;i+=2) { memcpy(&v,key+i,8); place=__crc32cd(place,v); } }
+    place=__crc32cw(place,key[RESOT_PS_KEY_WORDS-1]); place=(place^place>>16)&255u;
+    if(s_ng_spec_known[place].entry && !memcmp(s_ng_spec_known[place].key,key,sizeof key)) {
+        memcpy(s_ng_spec_last_key,key,sizeof key); s_ng_spec_last=s_ng_spec_known[place].entry;
+        return s_ng_spec_last;
+    }
+#endif
     memcpy(raw,key,sizeof raw);
     resot_ps_drop_unread(key); /* reWW: settings no pixel depends on */
     /* RE-SoT: RESOT_PS_FLAGS is SpecId 40 in the SPIR-V too (big hall, 2026-12-03). */
@@ -808,6 +843,9 @@ static NgTranslatedFragment *ng_specialized_ps_for(const HwPsConst *pc, uint32_t
     for(entry=s_ng.spec_ps[bucket];entry;entry=entry->next)
         if(!memcmp(key,entry->key,sizeof key)) {
             memcpy(s_ng_spec_last_key,raw,sizeof raw); s_ng_spec_last=entry;
+#if defined(__SWITCH__)
+            memcpy(s_ng_spec_known[place].key,raw,sizeof raw); s_ng_spec_known[place].entry=entry;
+#endif
             return entry;
         }
     entry=(NgTranslatedFragment*)calloc(1,sizeof *entry);
@@ -833,7 +871,7 @@ static void ng_fs_diag(const NgDraw *d,uint32_t vertices,const char *path)
     memcpy(seen[n++],sig,sizeof sig);
     fprintf(stderr,"[FSDIAG] %s draw: shader %u specialized %d misc3 %u rc_seen %d control %08X stages %u "
             "final %08X/%08X tex0 %ux%u valid %d tex1 %ux%u valid %d blend %d\n",
-            path,d->key.shader,d->key.specialized_ps!=NULL,d->pc.misc[3],s_gpu.rc_seen,s_gpu.rc.control,
+            path,d->key.shader,d->key.specialized_ps!=NULL,d->pc->misc[3],s_gpu.rc_seen,s_gpu.rc.control,
             s_gpu.rc.control&0xF,s_gpu.rc.final0,s_gpu.rc.final1,
             s_gpu.texs[0].width,s_gpu.texs[0].height,s_gpu.texs[0].valid,
             s_gpu.texs[1].width,s_gpu.texs[1].height,s_gpu.texs[1].valid,s_gpu.blend_enable);
@@ -857,8 +895,22 @@ static uint64_t ng_src_hash(uint64_t h,const void *data,size_t bytes)
 }
 /* The Switch's translation of packed words (malloc'd GLSL): variant 5 plain,
  * the others with the vsh_x barriers (see ng_translated_vs). */
+/* reT2T: a program's constants are a snapshot in every draw that changed one. The game's sit from c[96] up, so "c[0] to the last one
+ * read" was 1.5 to 3 KB a draw, copied by the drawing thread and again into the command memory, for a program that reads 15 to 30 of
+ * them. Programs that do not index their constants (variant 5) now find just those, side by side. RESOT_DENSE_CONSTANTS=0: as before. */
+static int ng_dense_on(void)
+{
+    static int on=-1;
+    if(on<0) { const char *e=getenv("RESOT_DENSE_CONSTANTS"); on=!(e && *e=='0'); }
+    return on;
+}
 static char *ng_vs_source(const uint32_t *words,uint32_t count,int variant)
 {
+    if(variant==5 && ng_dense_on()) {
+        uint8_t map[192],slot[192];
+        uint32_t n=resot_vsh_const_map(words,count,map,slot);
+        return resot_translate_vertex_dialect_d(ng_translated_vertex_head,words,count,0,0,1,n ? slot : NULL);
+    }
     return variant==5 ? resot_translate_vertex_dialect_x(ng_translated_vertex_head,words,count,0,0,1)
                       : resot_translate_vertex_exact(ng_translated_vertex_head,words,count,1);
 }
@@ -879,7 +931,7 @@ static uint64_t ng_vs_word_key(const uint32_t *words,uint32_t count,int variant)
         /* mad oPos/R1 with a relative constant, paired rsq, arl, dp4 + final */
         static const uint32_t probe[12]={0x2000000u|4u|4u<<4|15u<<7|8u<<11|1u<<15|15u<<19|1u<<24, 5u<<8, 2u|0x1Bu<<6|(3u|0xE4u<<6)<<16, 1u|1u<<2|0xE4u<<6,
                                            13u|1u<<15, 0u, 1u|0xE4u<<6, 1u|0xE4u<<6};
-        uint32_t w[12]; char *s; uint32_t version=RESOT_VS_WORD_KEY_VERSION;
+        uint32_t w[12]; char *s; uint32_t version=RESOT_VS_WORD_KEY_VERSION+(uint32_t)ng_dense_on(); /* reT2T: the fixed program indexes its constants */
         memcpy(w,probe,sizeof w);
         w[8]=7u|15u<<19|1u<<24|1u<<26; w[9]=9u|7u<<8; w[10]=2u|0xE4u<<6|(3u|0xE4u<<6)<<16; w[11]=1u|0xE4u<<6;
         s=ng_vs_source(w,3,variant);
@@ -1008,6 +1060,9 @@ static NgTranslatedVertex *ng_translated_vs(const uint32_t *words,uint32_t count
         free(entry->source); free(entry); return NULL;
     }
     entry->count=count; memcpy(entry->words,words,count*16);
+#if defined(__SWITCH__)
+    if(variant==5 && ng_dense_on()) { uint8_t slot[192]; entry->dense=resot_vsh_const_map(words,count,entry->map,slot); } /* reT2T */
+#endif
     entry->next=s_ng.translated_vs[bucket]; s_ng.translated_vs[bucket]=entry;
     s_ng.last_translated_generation=generation; s_ng.last_translated_vs=entry; /* RE-SoT */
     if(variant>=0 && variant<6) nv2a_vsh_program_memo()[variant]=entry; /* reWW */
@@ -1382,7 +1437,7 @@ static void ng_shutdown(void)
                 if(vertex->shader) SDL_ReleaseGPUShader(s_ng.device,vertex->shader);
                 SDL_DestroyMutex(vertex->lock); free(vertex->source); free(vertex);
             }
-            s_ng_spec_last=NULL; /* reWW: the memo above */
+            s_ng_spec_last=NULL; memset(s_ng_spec_known,0,sizeof s_ng_spec_known); /* reWW: the memo above */
             while((fragment=s_ng.spec_ps[i])!=NULL) {
                 s_ng.spec_ps[i]=fragment->next;
                 if(fragment->shader) SDL_ReleaseGPUShader(s_ng.device,fragment->shader);
@@ -1398,7 +1453,7 @@ static void ng_shutdown(void)
 #endif
     for (i = 0; i < NG_ENC_SETS; i++) { /* reWW: the current set is one of them */
         NgJob *j = &s_enc.jobs[i];
-        free(j->queued_vertices); free(j->queued); free(j->queued_indices); free(j->cpool); free(j->ppool);
+        free(j->queued_vertices); free(j->queued); free(j->queued_indices); free(j->cpool); free(j->ppool); free(j->fpool);
     }
     memset(&s_enc, 0, sizeof s_enc);
     resot_geometry_destroy(&s_ng.geometry); /* RE-SoT: no source snapshots survive device recreation. */
@@ -1635,25 +1690,53 @@ fail:
  * address; most textures are not targets. The targets' addresses, kept
  * together and rebuilt whenever a target is made or the set is dropped
  * (s_ng_surf_gen), answer "none" from two cache lines. */
-static uint32_t s_ng_surf_gen = 1, s_ng_surf_filter_gen, s_ng_surf_offsets[HW_MAX_SURFACES];
+static uint32_t s_ng_surf_gen = 1, s_ng_surf_filter_gen, s_ng_surf_offsets[HW_MAX_SURFACES], s_ng_surf_span[HW_MAX_SURFACES];
 /* reWW (perf): bumped by ng_mark instead of s_ng_tex_epoch (RESOT_TEX_MEMO_RT=0: old way). */
 static uint32_t s_ng_rt_mark_epoch = 1;
 static uint32_t s_ng_epoch_site[5];
-static uint32_t s_ng_hash_stat[7]; /* reWW diag: full texture hashes by reason, lines read, changed */ /* reWW: memo resets by site, per stats window */
+static uint32_t s_ng_hash_stat[8]; /* reWW diag: full texture hashes by reason, lines read, changed */ /* reWW: memo resets by site, per stats window */
 static int ng_tex_memo_rt(void)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("RESOT_TEX_MEMO_RT"); on = !(e && *e == '0'); }
     return on;
 }
+static void ng_surface_filter(void)
+{
+    for (uint32_t i = 0; i < HW_MAX_SURFACES; i++) {
+        const NgSurface *rs = &s_ng.surfaces[i];
+        uint64_t span = (uint64_t)rs->w * 4u * rs->h;
+        if (rs->bytes > span) span = rs->bytes;
+        s_ng_surf_offsets[i] = rs->color ? rs->offset : 0xFFFFFFFFu;
+        s_ng_surf_span[i] = !rs->color ? 0 : !span ? 1 : span > 0x7FFFFFFFu ? 0x7FFFFFFFu : (uint32_t)span;
+    }
+    s_ng_surf_filter_gen = s_ng_surf_gen;
+}
+/* reT2T: does any render target's memory hold this address (anywhere, not only at its start)? Asked for each texture of each frame. */
+static int ng_surface_covers(uint32_t offset)
+{
+    uint32_t i, in = 0;
+    if (s_ng_surf_filter_gen != s_ng_surf_gen) ng_surface_filter();
+    for (i = 0; i < HW_MAX_SURFACES; i++) in |= offset - s_ng_surf_offsets[i] < s_ng_surf_span[i];
+    return (int)in;
+}
 static int ng_surface_may_hold(uint32_t offset)
 {
     uint32_t i;
-    if (s_ng_surf_filter_gen != s_ng_surf_gen) {
-        for (i = 0; i < HW_MAX_SURFACES; i++)
-            s_ng_surf_offsets[i] = s_ng.surfaces[i].color ? s_ng.surfaces[i].offset : 0xFFFFFFFFu;
-        s_ng_surf_filter_gen = s_ng_surf_gen;
+    if (s_ng_surf_filter_gen != s_ng_surf_gen) ng_surface_filter();
+#if defined(__aarch64__)
+    {   /* reT2T: ~700 questions a frame, nearly always answered "no" at the end of the list */
+        typedef char eight_fit[HW_MAX_SURFACES % 8 == 0 ? 1 : -1];
+        const uint32x4_t o = vdupq_n_u32(offset);
+        uint32x4_t a = vdupq_n_u32(0), b = a;
+        (void)sizeof(eight_fit);
+        for (i = 0; i < HW_MAX_SURFACES; i += 8) {
+            a = vorrq_u32(a, vceqq_u32(vld1q_u32(&s_ng_surf_offsets[i]), o));
+            b = vorrq_u32(b, vceqq_u32(vld1q_u32(&s_ng_surf_offsets[i + 4]), o));
+        }
+        return vmaxvq_u32(vorrq_u32(a, b)) != 0;
     }
+#endif
     for (i = 0; i < HW_MAX_SURFACES; i++)
         if (s_ng_surf_offsets[i] == offset) return 1;
     return 0;
@@ -1759,7 +1842,7 @@ static void ng_glow_fresh(NgSurface *s)
     static uint32_t last_frame = ~0u;
     static unsigned told;
     if (on < 0) { const char *e = getenv("RESOT_GLOW_CLEAR"); on = !(e && *e == '0'); }
-    if (!on || !s || (s->offset & 0x0FFFFFFFu) != 0x0078D000u || s->w != 640) return;
+    if (!on || !s || (s->offset & 0x0FFFFFFFu) != REWW_GLOW_BASE || s->w != 640) return;
     if (s_gpu.clip_x || s_gpu.clip_y || s_gpu.clip_w != 320 || s_gpu.clip_h != 240) return;
     if (last_frame == s_hw.frame) return;
     last_frame = s_hw.frame;
@@ -1780,7 +1863,7 @@ static NgSurface *ng_surface(void)
     NgSurface *s = ng_surface_find();
 #if defined(REWW_RUNTIME) && REWW_RUNTIME
     ng_glow_fresh(s);
-    if (s && (s->offset & 0x0FFFFFFFu) == 0x0078D000u)
+    if (s && (s->offset & 0x0FFFFFFFu) == REWW_GLOW_BASE)
         glowev_add(s->w == 640 && (s_gpu.clip_w > 320 || s_gpu.clip_y + s_gpu.clip_h > 472),
                    "W %ux%u clip %u,%u %ux%u prim %u idx %u blend %d %x/%x t0 %08X %ux%u%s",
                    s->w, s->h, s_gpu.clip_x, s_gpu.clip_y, s_gpu.clip_w, s_gpu.clip_h, s_gpu.prim, s_gpu.idx_count,
@@ -1792,7 +1875,7 @@ static NgSurface *ng_surface(void)
          * the glow chain's levels -- clip wider than 320 or reaching past line 472. */
         static int on = -1; static unsigned n; static uint32_t seen[64]; static unsigned nseen;
         if (on < 0) { const char *e = getenv("RESOT_GLOW_LOG"); on = e && *e == '2'; }
-        if (on && s && (s->offset & 0x0FFFFFFFu) == 0x0078D000u && s->w == 640 &&
+        if (on && s && (s->offset & 0x0FFFFFFFu) == REWW_GLOW_BASE && s->w == 640 &&
             (s_gpu.clip_w > 320 || s_gpu.clip_y + s_gpu.clip_h > 472) && n < 400) {
             uint32_t sig = (s_gpu.clip_x * 31u + s_gpu.clip_y) * 131u + s_gpu.clip_w * 7u + s_gpu.clip_h +
                            (s_gpu.texs[0].valid ? dma_resolve(s_gpu.texs[0].offset) * 3u : 0u) + s_gpu.prim * 977u;
@@ -1812,9 +1895,42 @@ static NgSurface *ng_surface(void)
 #endif
     return s;
 }
+/* reT2T: T2T's real-time shadows. Several times a frame the game sets no colour target,
+ * clears a 1024x512 Z16 surface and draws the Prince into it as the light sees him, then
+ * draws the ground again (multiplied into the picture) with that depth surface as texture 1
+ * in mode 2 (3D projective), which on a depth format is a comparison: 1 where the stored
+ * depth is greater than r/q, else 0, filtered. Draws without a colour target were dropped
+ * and the depth texture was plain white: nobody had a shadow. Now such a pass gets a
+ * stand-in colour surface (never read, nothing is written to it) at an address no texture
+ * has, at the map's own size whatever the internal resolution. RESOT_SHADOWS=0: as before. */
+/* reT2T diag, RESOT_SEEN_LOG=1: draws of the rarely used effects, told every 300 frames when there were any:
+ * lamps on bumpy surfaces, stencil, points or lines, shadow maps read. */
+static uint32_t s_ng_seen[4];
+/* reT2T: lamps on bumpy surfaces (reww_ps_glsl.h). RESOT_LAMPS=0: without them, as before. */
+static int ng_lamps_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_LAMPS"); on = !(e && *e == '0'); }
+    return on;
+}
+static int ng_shadows_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RESOT_SHADOWS");
+#if defined(__SWITCH__)
+        on = !(e && *e == '0');
+#else
+        (void)e; on = 0; /* the comparison is written for reww_ps_glsl.h only */
+#endif
+        fprintf(stderr, "[RE-T2T] real-time shadows: %s\n", on ? "on" : "off");
+    }
+    return on;
+}
 static NgSurface *ng_surface_find(void)
 {
-    uint32_t bpp = surface_bpp(), w, h, off, i;
+    uint32_t bpp = surface_bpp(), w, h, off, i, sc;
+    int zonly = 0;
     NgSurface *out = NULL, *old = &s_ng.surfaces[0];
     /* RE-SoT: retire old targets only after their queued draws are submitted.
      * SDL retains in-flight resources; the independent composed frame remains
@@ -1860,16 +1976,29 @@ static NgSurface *ng_surface_find(void)
                 fprintf(stderr,"[HW native] Internal resolution: %d%% (%dp for 480-line guest)\n",percent,480*percent/100);
         }
     }
-    if (!s_gpu.color_offset || !bpp || !s_gpu.pitch) return NULL;
-    off = dma_resolve(s_gpu.color_offset); w = s_gpu.pitch / bpp;
-    s_hw_scale_offset = off; /* reWW: hw_drs_exempt */
+    if (!s_gpu.color_offset && s_gpu.zeta_offset && s_gpu.zeta_pitch && ng_shadows_on()) {
+        zonly = 1; off = 0xE0000000u | (s_gpu.zeta_offset & 0x0FFFFFFFu);
+        w = s_gpu.zeta_pitch / (hw_zmax_bits() == 0xFFFFu ? 2 : 4);
+        sc = HW_PERCENT_SCALE | 100u;
+    } else {
+        if (!s_gpu.color_offset || !bpp || !s_gpu.pitch) return NULL;
+        off = dma_resolve(s_gpu.color_offset); w = s_gpu.pitch / bpp;
+        s_hw_scale_offset = off; /* reWW: hw_drs_exempt */
+        sc = hw_surface_scale(w);
+    }
     h = s_gpu.clip_y + s_gpu.clip_h;
     if (!w || !h || w > 4096 || h > 4096) return NULL;
+    static uint32_t last; /* reT2T: the slot found last, looked at first: most draws go where the one before went (a slot per address and width, so no other can match) */
+    {
+        NgSurface *s = &s_ng.surfaces[last];
+        if (s->color && s->offset == off && s->w == w && s->h >= h && s->sc == sc) return s;
+    }
     for (i = 0; i < HW_MAX_SURFACES; i++) {
         NgSurface *s = &s_ng.surfaces[i];
         if (s->color && s->offset == off && s->w == w) {
             /* RE-SoT: rebuild a learned effect target when its quality changes. */
-            if (s->h >= h && s->sc == hw_surface_scale(w)) return s;
+            last = i;
+            if (s->h >= h && s->sc == sc) return s;
             out = s; break;
         }
         if (!s->color || (old->color && s->frame < old->frame)) old = s;
@@ -1884,7 +2013,7 @@ static NgSurface *ng_surface_find(void)
      * eviction in a busy fight. Grown targets keep their contents. */
     SDL_GPUTexture *grow_from = NULL;
     uint32_t grow_h = 0;
-    if (out->color && out->offset == off && out->w == w && out->h < h && out->sc == hw_surface_scale(w)) {
+    if (out->color && out->offset == off && out->w == w && out->h < h && out->sc == sc) {
         static unsigned told;
         if (out->clear_pending) ng_settle_color(out);
         grow_from = out->color; grow_h = out->h; out->color = NULL;
@@ -1898,12 +2027,12 @@ static NgSurface *ng_surface_find(void)
     if (s_ng.largest == out) s_ng.largest = NULL;
     memset(out, 0, sizeof *out);
     s_ng_tex_epoch++; s_ng_epoch_site[0]++; /* RE-SoT: ng_texture_body's memo */
-    out->offset = off; out->w = w; out->h = h; out->sc = hw_surface_scale(w);
+    out->offset = off; out->w = w; out->h = h; out->sc = sc; out->zonly = zonly;
 #if defined(REWW_RUNTIME) && REWW_RUNTIME
-    if ((off & 0x0FFFFFFFu) == 0x0078D000u) glowev_add(0, "surface MADE %ux%u (grow from %u lines)", w, h, grow_h); /* diag */
+    if ((off & 0x0FFFFFFFu) == REWW_GLOW_BASE) glowev_add(0, "surface MADE %ux%u (grow from %u lines)", w, h, grow_h); /* diag */
 #endif
     s_ng_surf_gen++;
-    out->bytes = s_gpu.pitch * h; /* RE-SoT: footprint for ng_surface_stale */
+    out->bytes = zonly ? 0 : s_gpu.pitch * h; /* RE-SoT: footprint for ng_surface_stale */
 
     out->color = ng_image(ng_px(w, out->sc), ng_py(h,out->sc), 0, 1,
         SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM);
@@ -1917,7 +2046,7 @@ static NgSurface *ng_surface_find(void)
              * as a console image that another pass drew a picture into. */
             static int dirty = -1;
             if (dirty < 0) { const char *e = getenv("RESOT_GLOW_DIRTY"); dirty = e && *e == '1'; }
-            if (dirty && (off & 0x0FFFFFFFu) == 0x0078D000u && w == 640)
+            if (dirty && (off & 0x0FFFFFFFu) == REWW_GLOW_BASE && w == 640)
                 target.clear_color.r = target.clear_color.g = target.clear_color.b = 0.6f;
         }
 #endif
@@ -1954,7 +2083,7 @@ static uint32_t ng_surface_ram_hash(const NgSurface *s)
      * console (run 18). A map load rewrites the whole area, which 256 find. */
     uint32_t n = s->bytes / 4, step = n > 256 ? n / 256 : 1, i, h = 2166136261u;
     if (!n || !hw_mem_ok(s->offset, s->bytes)) return 0;
-    for (i = 0; i < n; i += step) h = (h ^ p[i]) * 16777619u;
+    for (i = 0; i < n; i += step) { __builtin_prefetch(p + i + 10 * step); h = (h ^ p[i]) * 16777619u; }   /* a line each, too far apart for the processor to see the pattern */
     return h;
 }
 /* RE-SoT: a texture at a render target's address is sampled from the host
@@ -2048,6 +2177,7 @@ static void ng_mark(NgSurface *s)
     }
     NG_WRITTEN(s); /* RE-WW: snapshots of s are out of date */
     s->frame = s_hw.frame;
+    if (s->zonly) return; /* reT2T: never the picture to show */
     if (!s_ng.largest || s->w*s->h >= s_ng.largest->w*s_ng.largest->h) s_ng.largest = s;
 }
 /* RE-SoT: the glow chain's 160x120 source, drawn this frame
@@ -2088,7 +2218,7 @@ static void ng_settle_color(NgSurface *s)
         pass = SDL_BeginGPURenderPass(ng_cmd(),&target,1,NULL);
         if (!pass) ng_fail("settle color clear");
 #if defined(REWW_RUNTIME) && REWW_RUNTIME
-        if ((s->offset & 0x0FFFFFFFu) == 0x0078D000u) glowev_add(0, "clear SETTLED %ux%u host %p", s->w, s->h, (void *)s->color); /* diag */
+        if ((s->offset & 0x0FFFFFFFu) == REWW_GLOW_BASE) glowev_add(0, "clear SETTLED %ux%u host %p", s->w, s->h, (void *)s->color); /* diag */
 #endif
         SDL_EndGPURenderPass(pass);
         s_ng.stat_passes++;
@@ -2130,7 +2260,7 @@ static void ng_take_clears(SDL_GPUColorTargetInfo *ct, SDL_GPUDepthStencilTarget
         if (s->color == ct->texture && s->clear_pending) {
             ct->load_op = SDL_GPU_LOADOP_CLEAR; ct->clear_color = s->clear_color;
 #if defined(REWW_RUNTIME) && REWW_RUNTIME
-            if ((s->offset & 0x0FFFFFFFu) == 0x0078D000u) glowev_add(0, "clear TAKEN by pass %ux%u host %p", s->w, s->h, (void *)s->color); /* diag */
+            if ((s->offset & 0x0FFFFFFFu) == REWW_GLOW_BASE) glowev_add(0, "clear TAKEN by pass %ux%u host %p", s->w, s->h, (void *)s->color); /* diag */
 #endif
             s->clear_pending = 0;
             break;
@@ -2143,6 +2273,7 @@ static void ng_take_clears(SDL_GPUColorTargetInfo *ct, SDL_GPUDepthStencilTarget
         d->clear_mask = 0;
     }
 }
+static uint32_t s_ng_depth_gen = 1; /* reT2T: a depth image made or dropped: every remembered slot is asked again */
 static SDL_GPUTexture *ng_depth(NgSurface *s)
 {
     NgDepth *depth = NULL;
@@ -2151,9 +2282,20 @@ static SDL_GPUTexture *ng_depth(NgSurface *s)
     if (!s_gpu.zeta_offset) return NULL;
     /* RE-SoT: color targets can share one guest zeta allocation. Key depth
      * independently, as the D3D11 path does, rather than losing its contents. */
+    static uint32_t first[HW_MAX_SURFACES]; /* reT2T: the slot each target found last (the first match, as the search below finds it) */
+    static uint32_t gen_seen;
+    const uint32_t at = (uint32_t)(s - s_ng.surfaces);
+    if (gen_seen != s_ng_depth_gen + s_ng_surf_gen) { memset(first, 0, sizeof first); gen_seen = s_ng_depth_gen + s_ng_surf_gen; } /* both only grow */
+    if (at < HW_MAX_SURFACES && first[at]) {
+        NgDepth *d = &s_ng.depths[first[at] - 1];
+        if (d->image && d->offset == s_gpu.zeta_offset && d->w == w && d->h == h && (d->sampled || !s->zonly)) {
+            s->depth = d->image; return d->image;
+        }
+    }
     for (i = 0; i < HW_MAX_DEPTHS; i++) {
         NgDepth *d = &s_ng.depths[i];
-        if (d->image && d->offset == s_gpu.zeta_offset && d->w == w && d->h == h) {
+        if (d->image && d->offset == s_gpu.zeta_offset && d->w == w && d->h == h && (d->sampled || !s->zonly)) {
+            if (at < HW_MAX_SURFACES) first[at] = i + 1;
             s->depth = d->image; return d->image;
         }
         if (!d->image) depth = d;
@@ -2162,11 +2304,12 @@ static SDL_GPUTexture *ng_depth(NgSurface *s)
     if (depth->image) ng_flush_draws(); /* RE-SoT: preserve queued depth users. */
     if (depth->image) SDL_ReleaseGPUTexture(s_ng.device,depth->image);
     depth->clear_mask = 0; /* RE-SoT: a clear no pass consumed went with the old image. */
+    s_ng_depth_gen++;
     {
         SDL_GPUDepthStencilTargetInfo ds = {0};
         SDL_GPURenderPass *pass;
         s->depth = depth->image = ng_image(w, h, 0, 1,
-                           SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, s_ng.depth_format);
+                           SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | (s->zonly ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0), s_ng.depth_format);
         ds.texture = s->depth; ds.clear_depth = 1;
         ds.load_op = ds.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
         ds.store_op = ds.stencil_store_op = SDL_GPU_STOREOP_STORE;
@@ -2174,8 +2317,21 @@ static SDL_GPUTexture *ng_depth(NgSurface *s)
         if (!pass) ng_fail("initialize depth");
         SDL_EndGPURenderPass(pass);
     }
-    depth->offset = s_gpu.zeta_offset; depth->w = w; depth->h = h;
+    depth->offset = s_gpu.zeta_offset; depth->w = w; depth->h = h; depth->sampled = s->zonly;
     return s->depth;
+}
+/* reT2T: the shadow map a depth texture reads (formats 2A-31: linear and swizzled Z24/Z16), or NULL. */
+static NgDepth *ng_shadow_map(const Texture *t)
+{
+    uint32_t i;
+    if (t->cube || t->color < 0x2A || t->color > 0x31 || !ng_shadows_on()) return NULL;
+    for (i = 0; i < HW_MAX_DEPTHS; i++) {
+        NgDepth *d = &s_ng.depths[i];
+        if (!d->image || !d->sampled || (d->offset & 0x0FFFFFFFu) != (t->offset & 0x0FFFFFFFu)) continue;
+        if (d->clear_mask) ng_settle_depth(d->image);
+        return d;
+    }
+    return NULL;
 }
 static SDL_GPUTexture *ng_texture_body(int stage, NgSurface *target);
 #if defined(REWW_RUNTIME) && REWW_RUNTIME
@@ -2274,6 +2430,7 @@ static void ng_dirty_add(NgSurface *s)
 {
     SDL_Rect wr;
     ng_dirty_sync(s->color);
+    if (s_ng_dirty_all) return; /* reT2T */
     if (s->clear_pending) { s_ng_dirty_all = 1; return; }
     ng_scissor_rect(s, s_gpu.clip_x, s_gpu.clip_y, s_gpu.clip_x + s_gpu.clip_w, s_gpu.clip_y + s_gpu.clip_h, &wr);
     if (s_ng_dirty_n < 16) s_ng_dirty_r[s_ng_dirty_n++] = wr; else s_ng_dirty_all = 1;
@@ -2353,7 +2510,7 @@ static SDL_GPUTexture *ng_subrect_texture(NgSurface *s, uint32_t x, uint32_t y, 
         s_ng_inplace_count++;
         ng_snap_report();
 #if defined(REWW_RUNTIME) && REWW_RUNTIME
-        if ((s->offset & 0x0FFFFFFFu) == 0x0078D000u)
+        if ((s->offset & 0x0FFFFFFFu) == REWW_GLOW_BASE)
             glowev_add(0, "INPLACE read %ux%u+%u+%u of %ux%u host %p (target %p)", x1 - x0, y1 - y0, x0, y0,
                        s->w, s->h, (void *)s->color, s_ng_inplace_target ? (void *)s_ng_inplace_target->color : NULL);
 #endif
@@ -2541,17 +2698,7 @@ static SDL_GPUTexture *ng_texture_body(int stage, NgSurface *target)
         memo[k].target = target; memo[k].frame = s_hw.frame; memo[k].epoch = s_ng_tex_epoch;
         memo[k].image = image;
         memo[k].rt_epoch = s_ng_rt_mark_epoch;
-        {   /* reWW: does any render target's memory hold this address? */
-            uint32_t i, sens = 0;
-            for (i = 0; i < HW_MAX_SURFACES && !sens; i++) {
-                const NgSurface *rs = &s_ng.surfaces[i];
-                uint64_t span = (uint64_t)rs->w * 4u * rs->h;
-                if (rs->bytes > span) span = rs->bytes;
-                if (rs->color && t->offset >= rs->offset && (uint64_t)(t->offset - rs->offset) < (span ? span : 1))
-                    sens = 1;
-            }
-            memo[k].rt_sens = sens;
-        }
+        memo[k].rt_sens = (uint32_t)ng_surface_covers(t->offset);   /* reWW: does any render target's memory hold this address? */
     }
     return image;
 }
@@ -2593,6 +2740,23 @@ static uint32_t ng_tex_probe(const Texture *t)
     for (k = 0; k < 8; k++) /* RE-SoT (safe cut 6): overlap the eight lines' misses */
         __builtin_prefetch(p + (size_t)(lines > 1 ? (uint32_t)((uint64_t)k * (lines - 1) / 7) : 0) * 64);
     if (t->palette) __builtin_prefetch((const uint8_t *)xbox_GetMemoryOffset() + t->palette);
+#if defined(__ARM_FEATURE_CRC32)
+    if (bytes >= 64) { /* reT2T: four lanes of CRC32C instead of 128 multiplies one after the other */
+        uint32_t c[4] = {0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu};
+        uint64_t w[8];
+        for (k = 0; k < 8; k++) {
+            memcpy(w, p + (size_t)(lines > 1 ? (uint32_t)((uint64_t)k * (lines - 1) / 7) : 0) * 64, 64);
+            for (j = 0; j < 4; j++) c[j] = __crc32cd(c[j], w[j]);
+            for (j = 0; j < 4; j++) c[j] = __crc32cd(c[j], w[4 + j]);
+        }
+        if (t->palette) {
+            memcpy(w, (const uint8_t *)xbox_GetMemoryOffset() + t->palette, 64);
+            for (j = 0; j < 4; j++) c[j] = __crc32cd(__crc32cd(c[j], w[j]), w[4 + j]);
+        }
+        h = c[0] ^ c[1] * 0x9E3779B1u ^ c[2] * 0x85EBCA77u ^ c[3] * 0xC2B2AE3Du;
+        return h ^ resot_ui_texture_variant(t->width, t->height);
+    }
+#endif
     for (k = 0; k < 8; k++) {
         uint32_t l = lines > 1 ? (uint32_t)((uint64_t)k * (lines - 1) / 7) : 0;
         const uint32_t *w = (const uint32_t *)(p + (size_t)l * 64);
@@ -2615,10 +2779,42 @@ static int ng_tex_probe_ok(const NgTexture *c, const Texture *t)
     uint32_t every = ng_tex_every(), idx = (uint32_t)(c - s_ng.textures);
     if (every <= 1 || (!t->cube && hw_tex_bytes(t) <= 4096)) return 0;
     if (s_hw.frame - c->changed < NG_TEX_SETTLE) return 0;
+    if (every < 16 && s_hw.frame - c->changed >= 600u) every *= 2; /* reT2T: unchanged for ten seconds */
     if ((s_hw.frame + idx) % every == 0) return 0;
     return ng_tex_probe(t) == c->probe;
 }
 #endif
+/* reT2T: a frame looks its textures up in the last one's order (Order): the entry expected is tried first, where the walk below read
+ * eight entries on average, a cache miss each; two textures ahead the entry is asked for, one ahead the bytes its check reads. */
+static Order s_order_tex;
+static uint32_t s_ahead_tex;               /* the place up to which entries were asked for */
+static inline int ng_texture_is(const NgTexture *e, const Texture *t)
+{
+    const Texture *g = &e->guest;
+    return e->image && g->offset == t->offset && g->color == t->color && g->width == t->width && g->height == t->height &&
+           g->pitch == t->pitch && g->palette == t->palette && g->cube == t->cube && g->levels == t->levels;
+}
+static void ng_texture_ahead(uint32_t id)
+{
+    order_use(&s_order_tex, id);
+    const uint32_t at = s_order_tex.at, a = order_next(&s_order_tex, 0), b = order_next(&s_order_tex, 1);
+    if (a < HW_MAX_TEXTURES && s_ahead_tex > at) {
+        const NgTexture *e = &s_ng.textures[a];
+        if (e->image && !e->blank && e->bytes) {
+            const uint8_t *p = (const uint8_t *)xbox_GetMemoryOffset() + e->guest.offset;
+            const uint32_t lines = e->bytes / 64;
+#if defined(__SWITCH__)
+            if (e->bytes > 4096 && s_hw.frame - e->changed >= NG_TEX_SETTLE)
+                for (uint32_t k = 0; k < 8; k++) ahead_push(p + (size_t)((uint64_t)k * (lines - 1) / 7) * 64);      /* ng_tex_probe */
+            else
+#endif
+                for (uint32_t k = 0; k < 6 && k <= lines; k++) ahead_push(p + (size_t)k * 64);
+            if (e->guest.palette) ahead_push((const uint8_t *)xbox_GetMemoryOffset() + e->guest.palette);
+        }
+    } else if (a < HW_MAX_TEXTURES) { ahead_push(&s_ng.textures[a]); ahead_push((const char *)&s_ng.textures[a + 1] - 1); }
+    if (b < HW_MAX_TEXTURES) { ahead_push(&s_ng.textures[b]); ahead_push((const char *)&s_ng.textures[b + 1] - 1); }
+    s_ahead_tex = at + 2;
+}
 static SDL_GPUTexture *ng_texture_lookup(int stage, NgSurface *target)
 {
     const Texture *t = &s_gpu.texs[stage];
@@ -2659,14 +2855,14 @@ static SDL_GPUTexture *ng_texture_lookup(int stage, NgSurface *target)
                         t->offset, t->width, t->height, host->offset, host->frame, s_hw.frame);
             host = NULL;
         }
-        if (!host && s_hw.frame > 600 && (t->offset & 0x0FFFFFFFu) >= 0x0078D000u && (t->offset & 0x0FFFFFFFu) < 0x008C0000u) {
+        if (!host && s_hw.frame > 600 && (t->offset & 0x0FFFFFFFu) >= REWW_GLOW_BASE && (t->offset & 0x0FFFFFFFu) < REWW_GLOW_END) {
             static unsigned told;  /* reWW: the glow levels inside 8078D000 should always find it */
             if (told++ < 60)
                 fprintf(stderr, "[RE-WW subrect] %08X %ux%u pitch %u: no render target holds it (frame %u)\n",
                         t->offset, t->width, t->height, t->pitch, s_hw.frame);
         }
-        if ((t->offset & 0x0FFFFFFFu) >= 0x0078D000u && (t->offset & 0x0FFFFFFFu) < 0x008C0000u)
-            glowev_add((t->offset & 0x0FFFFFFFu) == 0x0078D000u && t->width == 640 && t->height >= 448 &&
+        if ((t->offset & 0x0FFFFFFFu) >= REWW_GLOW_BASE && (t->offset & 0x0FFFFFFFu) < REWW_GLOW_END)
+            glowev_add((t->offset & 0x0FFFFFFFu) == REWW_GLOW_BASE && t->width == 640 && t->height >= 448 &&
                        (host || s_gpu.prim != NV_PRIM_QUADS || s_gpu.idx_count != 4),   /* not the movie */
                        "R %08X %ux%u p%u a%u/%u from %s %ux%u+%u+%u into %08X %ux%u prim %u idx %u blend %d %x/%x",
                        dma_resolve(t->offset), t->width, t->height, t->pitch, t->addr_u, t->addr_v,
@@ -2680,7 +2876,7 @@ static SDL_GPUTexture *ng_texture_lookup(int stage, NgSurface *target)
             static int on = -1; static unsigned n; static uint32_t last_f = ~0u, last_sig;
             if (on < 0) { const char *e = getenv("RESOT_GLOW_LOG"); on = e && *e == '2'; }
             uint32_t o = t->offset & 0x0FFFFFFFu;
-            if (on && n < 600 && o >= 0x0078D000u && o < 0x008C0000u && s_hw.frame > 600) {
+            if (on && n < 600 && o >= REWW_GLOW_BASE && o < REWW_GLOW_END && s_hw.frame > 600) {
                 uint32_t sig = o ^ (t->width << 20) ^ (t->height << 8) ^ (host ? host->h : 0);
                 if (s_hw.frame != last_f || sig != last_sig) {
                     n++; last_sig = sig;
@@ -2743,15 +2939,16 @@ static SDL_GPUTexture *ng_texture_lookup(int stage, NgSurface *target)
     if (!hw_mem_ok(t->offset, t->cube ? 6*tex_face_stride(t) : hw_tex_bytes(t))
             || !hw_palette_ok(t)) return NULL; /* RE-SoT: bounded palette, see hw_palette_ok. */
     slot = (t->offset >> 6)*2654435761u >> 22;
-    for (i = 0; i < 16; i++) {
+    order_frame(&s_order_tex, s_hw.frame);
+    i = order_next(&s_order_tex, 0);
+    if (i < HW_MAX_TEXTURES && ng_texture_is(&s_ng.textures[i], t)) c = &s_ng.textures[i];
+    else for (i = 0; i < 16; i++) {
         NgTexture *e = &s_ng.textures[(slot+i) & (HW_MAX_TEXTURES-1)];
-        const Texture *g = &e->guest;
-        if (e->image && g->offset == t->offset && g->color == t->color &&
-            g->width == t->width && g->height == t->height && g->pitch == t->pitch &&
-            g->palette == t->palette && g->cube == t->cube && g->levels == t->levels) { c = e; break; }
+        if (ng_texture_is(e, t)) { c = e; break; }
         if (!victim || !e->image || (victim->image && e->used < victim->used)) victim = e;
     }
     if (c && c->checked == s_hw.frame) { c->used = s_hw.frame; return c->image; }
+    if (c) ng_texture_ahead((uint32_t)(c - s_ng.textures));
 #if defined(REWW_RUNTIME) && REWW_RUNTIME
     if (c && c->blank) { c->checked = c->used = s_hw.frame; return c->image; } /* reWW: see NgTexture.blank */
 #endif
@@ -2776,8 +2973,14 @@ static SDL_GPUTexture *ng_texture_lookup(int stage, NgSurface *target)
         NG_SECT_END(NG_SECT_HASH);
         if (probed) { c->checked = c->used = s_hw.frame; return c->image; }
     }
-    if (c && c->hash != hash) s_ng_hash_stat[6]++; /* reWW diag: content changed */
+    if (c && c->hash != hash) {
+        s_ng_hash_stat[6]++; /* reWW diag: content changed */
+#if defined(__SWITCH__)
+        if (c->bytes > 4096 && s_hw.frame - c->changed >= NG_TEX_SETTLE && c->checked == s_hw.frame - 1 && ng_tex_probe(t) == c->probe) s_ng_hash_stat[7]++; /* reT2T: the eight lines did not see it */
+#endif
+    }
     if (c && c->hash == hash) {
+        c->bytes = t->cube ? 6 * tex_face_stride(t) : hw_tex_bytes(t);
 #if defined(__SWITCH__)
         c->probe = ng_tex_probe(t);
 #endif
@@ -2905,6 +3108,21 @@ static SDL_GPUSampler *ng_sampler(const Texture *t)
     }
     return s_ng.samplers[u][v][linear];
 }
+/* reT2T: 1 where the stored depth is greater than the pixel's (all four texels, filtered), as the game
+ * asks: its only comparison is 0x204 (0x000CE1C5, 0x000D5CE8), switched off with 0x200 (0x000D5F51). */
+static SDL_GPUSampler *ng_shadow_sampler(void)
+{
+    static SDL_GPUSampler *sampler;
+    if (!sampler) {
+        SDL_GPUSamplerCreateInfo ci = {0};
+        ci.min_filter = ci.mag_filter = SDL_GPU_FILTER_LINEAR; ci.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        ci.address_mode_u = ci.address_mode_v = ci.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        ci.max_lod = 1000; ci.enable_compare = true; ci.compare_op = SDL_GPU_COMPAREOP_LESS;
+        sampler = SDL_CreateGPUSampler(s_ng.device, &ci);
+        if (!sampler) ng_fail("create shadow sampler");
+    }
+    return sampler;
+}
 static SDL_GPUBlendFactor ng_factor(uint32_t f, int alpha)
 {
     switch (f) {
@@ -3003,6 +3221,14 @@ static SDL_GPUGraphicsPipeline *ng_pipeline_build(const NgPipelineKey *key, int 
         ci.depth_stencil_state.front_stencil_state.depth_fail_op = SDL_GPU_STENCILOP_KEEP;
         ci.depth_stencil_state.front_stencil_state.pass_op = SDL_GPU_STENCILOP_REPLACE;
         ci.depth_stencil_state.back_stencil_state = ci.depth_stencil_state.front_stencil_state;
+    } else if (key->stencil) { /* reT2T */
+        SDL_GPUStencilOpState *st = &ci.depth_stencil_state.front_stencil_state;
+        ci.depth_stencil_state.enable_stencil_test = true;
+        ci.depth_stencil_state.compare_mask = (Uint8)key->stencil_masks; ci.depth_stencil_state.write_mask = (Uint8)(key->stencil_masks >> 8);
+        st->compare_op = (SDL_GPUCompareOp)(SDL_GPU_COMPAREOP_NEVER + (key->stencil >> 1 & 7));
+        st->fail_op = (SDL_GPUStencilOp)(key->stencil >> 4 & 15); st->depth_fail_op = (SDL_GPUStencilOp)(key->stencil >> 8 & 15);
+        st->pass_op = (SDL_GPUStencilOp)(key->stencil >> 12 & 15);
+        ci.depth_stencil_state.back_stencil_state = *st;
     }
     /* NV compare encodings: NEVER=0x200, LESS=0x201, ..., ALWAYS=0x207. */
     ci.depth_stencil_state.compare_op = (SDL_GPUCompareOp)(SDL_GPU_COMPAREOP_NEVER + (key->cmp&7));
@@ -3328,6 +3554,101 @@ static SDL_GPUGraphicsPipeline *ng_pipeline_body(const NgPipelineKey *key, int m
     return p->gpu;
 }
 
+/* reT2T: one texture stage's part of the constants and its two bindings (ng_constants; ng_same_draw redoes changed stages alone). */
+static void ng_constants_stage(NgSurface *s, HwPsConst *pc, SDL_GPUTextureSamplerBinding tex[8], uint32_t i)
+{
+    const Texture *t = &s_gpu.texs[i];
+    uint32_t mode = (s_gpu.rc.stage_program >> (5*i))&31;
+    if (s_gpu.rc_seen && !mode) {
+        /* reT2T: a stage switched off (half of all). No program or key reads what its leftover settings say (resot_ps_drop_unread), so
+         * they are not asked: always the same words, which also lets more draws share constants and bindings. */
+        static const Texture none;
+        pc->tscale[i][0] = pc->tscale[i][1] = 1; pc->tscale[i][2] = pc->tscale[i][3] = 0;
+        tex[i].texture = s_ng.white; tex[i+4].texture = s_ng.white_cube;
+        tex[i].sampler = tex[i+4].sampler = ng_sampler(&none);
+        return;
+    }
+    hw_border_constants(pc, i, t); /* RE-SoT: same guest border as D3D11. */
+    SDL_GPUTexture *image = NULL;
+    NgDepth *map = s_gpu.rc_seen && mode == 2 && t->valid && !s_hw.batch_debug ? ng_shadow_map(t) : NULL; /* reT2T */
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+    /* RE-WW: dependent AR/GB stages (15/16) sample a texture too. reT2T: and 6 (heat haze). */
+    if (s_gpu.rc_seen && mode == 6 && i) {
+        memcpy(pc->subr[2*i], t->bump, sizeof t->bump);   /* free: only mode 1 reads in place */
+        static unsigned shown; static uint32_t last[7];
+        const Texture *r = &s_gpu.texs[i-1];
+        uint32_t now[7] = {r->color, r->filter>>28, r->width<<16|r->height, t->color, t->width<<16|t->height, t->bump[0], t->bump[2]};
+        if (shown < 12 && memcmp(now, last, sizeof now)) {
+            float m[4]; memcpy(m, t->bump, sizeof m); memcpy(last, now, sizeof now); shown++;
+            fprintf(stderr, "[BUMP] stage %u: ripple format %02X signs %X %ux%u levels %u, picture %02X %ux%u, matrix %g %g %g %g\n", i,
+                    r->color, r->filter>>28, r->width, r->height, r->levels, t->color, t->width, t->height, m[0], m[1], m[2], m[3]);
+        }
+    }
+    if (map) s_ng_seen[3]++;
+    if (s_gpu.rc_seen && resot_ps_dot_table(i, mode)) {   /* reT2T: a lamp on a bumpy surface (reww_ps_glsl.h) */
+        static unsigned said;
+        s_ng_seen[0]++;
+        const Texture *n = &s_gpu.texs[1];
+        uint32_t known = (s_gpu.rc.dot_mapping & 0xFF0) == 0x110 && (s_gpu.rc.stage_input & 0xFF0000) == 0x110000 && ((s_gpu.rc.stage_program >> 10) & 31) == 17;
+        if (!(said >> known & 1)) {
+            said |= 1u << known;
+            fprintf(stderr, "[LAMP] %s: mapping %X inputs %X stages %X, table %02X %ux%u at %08X wrap %u %u, directions %02X %ux%u at %08X\n", known ? "lamps on bumpy surfaces" : "SETTINGS NOT DRAWN RIGHT",
+                    s_gpu.rc.dot_mapping, s_gpu.rc.stage_input, s_gpu.rc.stage_program, t->color, t->width, t->height, t->offset, t->addr_u, t->addr_v, n->color, n->width, n->height, n->offset);
+        }
+    }
+    if (map) image = map->image;
+    else if ((s_gpu.rc_seen ? (mode >= 1 && mode <= 3) || (i && resot_ps_dependent(mode)) || (resot_ps_dot_table(i, mode) && ng_lamps_on()) : i == 0) && t->valid) {
+        /* reWW: in place only where stage_uv is exact: a projective 2D read
+         * (mode 1, or stage 0 without combiners), clamped both ways (no wrap or
+         * mirror), no guest border drawn, not a shadow map or cube. */
+        uint32_t au = t->addr_u < 6 ? t->addr_u : 3, av = t->addr_v < 6 ? t->addr_v : 3;
+        /* ng_sampler: modes 0, 3, 4 and 5 all sample clamp-to-edge; a guest border
+         * (4) is then blended by guest_border from the rectangle's own 0..1, as
+         * with the copy. */
+        static int addr3 = -1;   /* reWW diag: RESOT_INPLACE_ADDR3=0 keeps copies for clamp-to-edge (3) reads */
+        if (addr3 < 0) { const char *e = getenv("RESOT_INPLACE_ADDR3"); addr3 = !(e && *e == '0'); }
+        s_ng_inplace_ok = (s_gpu.rc_seen ? mode == 1 : 1) && !t->cube &&
+                          au != 1 && au != 2 && av != 1 && av != 2 && !hw_shadow_receiver(t) &&
+                          (addr3 || (au != 3 && av != 3));
+        s_ng_inplace_dbg[0] = i; s_ng_inplace_dbg[1] = s_gpu.rc_seen ? mode : 99;
+        s_ng_inplace_dbg[2] = t->addr_u; s_ng_inplace_dbg[3] = t->addr_v;
+        s_ng_inplace_why = s_ng_inplace_ok ? 1 : !(s_gpu.rc_seen ? mode == 1 : 1) ? 2 :
+                           !(au != 1 && au != 2 && av != 1 && av != 2) ? 3 : 5;
+        s_ng_inplace.valid = 0; s_ng_inplace_target = s;
+        image = ng_texture(i, s);
+        s_ng_inplace_ok = 0; s_ng_inplace_why = 1; s_ng_inplace_target = NULL;
+        if (s_ng_inplace.valid && image) {
+            memcpy(pc->subr[2*i], s_ng_inplace.m, sizeof s_ng_inplace.m);
+            pc->subr[2*i+1][0] = s_ng_inplace.h[0]; pc->subr[2*i+1][1] = s_ng_inplace.h[1];
+            for (int c = 0; c < 2; c++) /* reWW: the rectangle's far limit, for reww_ps_glsl.h */
+                pc->subr[2*i+1][2+c] = (s_ng_inplace.m[2+c] + s_ng_inplace.m[c]) - s_ng_inplace.h[c];
+            pc->misc[1] |= 16u << i;
+        }
+        s_ng_inplace.valid = 0;
+    }
+#else
+    if ((s_gpu.rc_seen ? mode >= 1 && mode <= 3 : i == 0) && t->valid) image = ng_texture(i, s);
+#endif
+    pc->tscale[i][0] = pc->tscale[i][1] = 1;
+    if (t->valid && !tex_size_from_format(t->color)) {
+        pc->tscale[i][0] = 1.0f/t->width; pc->tscale[i][1] = 1.0f/t->height;
+    }
+    pc->tscale[i][2] = image ? 1.0f : 0;
+    pc->tscale[i][3] = image && t->cube ? 1.0f : 0;
+    /* RE-SoT: RGB565 target alpha is implicit one, not the BGRA clear
+     * alpha left by RGB-only casters. Clip only proven shadow receivers. */
+    if(t->valid && (t->color==0x05 || t->color==0x11)) pc->misc[2]|=1u<<i;
+    if(hw_shadow_receiver(t)) pc->misc[1]|=1u<<i;
+    tex[i].texture = image && !t->cube ? image : s_ng.white;
+    tex[i+4].texture = image && t->cube ? image : s_ng.white_cube;
+    tex[i].sampler = tex[i+4].sampler = ng_sampler(t);
+    if (map) { /* reT2T: resot_native_combiner.h RESOT_PS_DEPTHCMP */
+        pc->tscale[i][0] = 1.0f/map->w; pc->tscale[i][1] = 1.0f/map->h;
+        pc->subr[2*i][0] = t->color == 0x2C || t->color == 0x2D || t->color == 0x30 || t->color == 0x31 ? 1.0f/65535 : 1.0f/16777215;
+        pc->misc[1] |= 0x100u << i;
+        tex[i].sampler = ng_shadow_sampler();
+    }
+}
 static void ng_constants(NgSurface *s, NgVsConst *vc, HwPsConst *pc, SDL_GPUTextureSamplerBinding tex[8])
 {
     uint32_t i;
@@ -3339,12 +3660,15 @@ static void ng_constants(NgSurface *s, NgVsConst *vc, HwPsConst *pc, SDL_GPUText
      * clear the whole NgDraw first (console run 2: 1.2% of the executor). */
     vc->vp[0] = 2.0f/s->w; vc->vp[1] = 2.0f/s->h; vc->vp[2] = 1.0f/hw_zmax_bits();
     vc->vp[3] = (float)hw_depthless_shadow(); /* RE-SoT: preserve depthless shadow casters on Vulkan/D3D12 too. */
-    vc->ws[0] = main_view && !s_hw.batch_full_width ? 1.0f/s_hw.widen : 1;
+    vc->pad[3] = vc->vp[3] > 0.5f ? 0.0f : 1e30f; /* reT2T: the limits of z, s_hw_hlsl_vs_common */
+    vc->ws[0] = main_view && !s_hw.batch_full_width && !s_hw.native_wide ? 1.0f/s_hw.widen : 1;
     if (main_view && s_hw.batch_projected_screen) vc->ws[0] = s_hw.widen;
     if (main_view && s_hw.batch_projected_2d) vc->ws[0] = 1; /* RE-SoT: hw_classify_screen */
     vc->ws[1] = (float)s->w; vc->ws[2] = 1;
     if (main_view && s_hw.batch_hud) { vc->ws[0] = 1; vc->ws[3] = hw_hud_shift(); }
-    for (i = 0; i < 8; i++) {
+    uint32_t stages = s_gpu.rc_seen ? s_gpu.rc.control & 255u : 0;
+    if (stages > 8) stages = 8; /* reT2T: only the stages in use, no shader or key reads the others (they stay 0) */
+    for (i = 0; i < stages; i++) {
         pc->cw[i][0] = s_gpu.rc.color_icw[i]; pc->cw[i][1] = s_gpu.rc.alpha_icw[i];
         pc->cw[i][2] = s_gpu.rc.color_ocw[i]; pc->cw[i][3] = s_gpu.rc.alpha_ocw[i];
         hw_color4(s_gpu.rc.factor0[i], pc->fac0[i]); hw_color4(s_gpu.rc.factor1[i], pc->fac1[i]);
@@ -3358,59 +3682,7 @@ static void ng_constants(NgSurface *s, NgVsConst *vc, HwPsConst *pc, SDL_GPUText
     { float r = pc->fogc[2]; pc->fogc[2] = pc->fogc[0]; pc->fogc[0] = r; }
     pc->misc[0] = (uint32_t)s_gpu.rc_seen;
     pc->misc[3] = (uint32_t)s_hw.batch_debug;
-    for (i = 0; i < 4; i++) {
-        const Texture *t = &s_gpu.texs[i];
-        uint32_t mode = (s_gpu.rc.stage_program >> (5*i))&31;
-        hw_border_constants(pc, i, t); /* RE-SoT: same guest border as D3D11. */
-        SDL_GPUTexture *image = NULL;
-#if defined(REWW_RUNTIME) && REWW_RUNTIME
-        /* RE-WW: dependent AR/GB stages (15/16) sample a texture too. */
-        if ((s_gpu.rc_seen ? (mode >= 1 && mode <= 3) || mode == 15 || mode == 16 : i == 0) && t->valid) {
-            /* reWW: in place only where stage_uv is exact: a projective 2D read
-             * (mode 1, or stage 0 without combiners), clamped both ways (no wrap or
-             * mirror), no guest border drawn, not a shadow map or cube. */
-            uint32_t au = t->addr_u < 6 ? t->addr_u : 3, av = t->addr_v < 6 ? t->addr_v : 3;
-            /* ng_sampler: modes 0, 3, 4 and 5 all sample clamp-to-edge; a guest border
-             * (4) is then blended by guest_border from the rectangle's own 0..1, as
-             * with the copy. */
-            static int addr3 = -1;   /* reWW diag: RESOT_INPLACE_ADDR3=0 keeps copies for clamp-to-edge (3) reads */
-            if (addr3 < 0) { const char *e = getenv("RESOT_INPLACE_ADDR3"); addr3 = !(e && *e == '0'); }
-            s_ng_inplace_ok = (s_gpu.rc_seen ? mode == 1 : 1) && !t->cube &&
-                              au != 1 && au != 2 && av != 1 && av != 2 && !hw_shadow_receiver(t) &&
-                              (addr3 || (au != 3 && av != 3));
-            s_ng_inplace_dbg[0] = i; s_ng_inplace_dbg[1] = s_gpu.rc_seen ? mode : 99;
-            s_ng_inplace_dbg[2] = t->addr_u; s_ng_inplace_dbg[3] = t->addr_v;
-            s_ng_inplace_why = s_ng_inplace_ok ? 1 : !(s_gpu.rc_seen ? mode == 1 : 1) ? 2 :
-                               !(au != 1 && au != 2 && av != 1 && av != 2) ? 3 : 5;
-            s_ng_inplace.valid = 0; s_ng_inplace_target = s;
-            image = ng_texture(i, s);
-            s_ng_inplace_ok = 0; s_ng_inplace_why = 1; s_ng_inplace_target = NULL;
-            if (s_ng_inplace.valid && image) {
-                memcpy(pc->subr[2*i], s_ng_inplace.m, sizeof s_ng_inplace.m);
-                pc->subr[2*i+1][0] = s_ng_inplace.h[0]; pc->subr[2*i+1][1] = s_ng_inplace.h[1];
-                for (int c = 0; c < 2; c++) /* reWW: the rectangle's far limit, for reww_ps_glsl.h */
-                    pc->subr[2*i+1][2+c] = (s_ng_inplace.m[2+c] + s_ng_inplace.m[c]) - s_ng_inplace.h[c];
-                pc->misc[1] |= 16u << i;
-            }
-            s_ng_inplace.valid = 0;
-        }
-#else
-        if ((s_gpu.rc_seen ? mode >= 1 && mode <= 3 : i == 0) && t->valid) image = ng_texture(i, s);
-#endif
-        pc->tscale[i][0] = pc->tscale[i][1] = 1;
-        if (t->valid && !tex_size_from_format(t->color)) {
-            pc->tscale[i][0] = 1.0f/t->width; pc->tscale[i][1] = 1.0f/t->height;
-        }
-        pc->tscale[i][2] = image ? 1.0f : 0;
-        pc->tscale[i][3] = image && t->cube ? 1.0f : 0;
-        /* RE-SoT: RGB565 target alpha is implicit one, not the BGRA clear
-         * alpha left by RGB-only casters. Clip only proven shadow receivers. */
-        if(t->valid && (t->color==0x05 || t->color==0x11)) pc->misc[2]|=1u<<i;
-        if(hw_shadow_receiver(t)) pc->misc[1]|=1u<<i;
-        tex[i].texture = image && !t->cube ? image : s_ng.white;
-        tex[i+4].texture = image && t->cube ? image : s_ng.white_cube;
-        tex[i].sampler = tex[i+4].sampler = ng_sampler(t);
-    }
+    for (i = 0; i < 4; i++) ng_constants_stage(s, pc, tex, i);
 #if defined(REWW_RUNTIME) && REWW_RUNTIME
     ng_dirty_add(s);   /* reWW: after this draw's reads (a copy above starts a new list) */
 #endif
@@ -3418,18 +3690,27 @@ static void ng_constants(NgSurface *s, NgVsConst *vc, HwPsConst *pc, SDL_GPUText
 #if defined(__SWITCH__)
 void RESOT_UploadHostToGPUBuffer(SDL_GPUCopyPass *pass, const void *data, const SDL_GPUBufferRegion *dst); /* sdl_gpu_deko3d.cpp */
 void RESOT_UploadHostToGPURing(SDL_GPUCopyPass *pass, const void *data, const SDL_GPUBufferRegion *dst); /* reWW: no barrier before */
+void RESOT_UploadHostToGPUMore(SDL_GPUCopyPass *pass, const void *data, const SDL_GPUBufferRegion *dst); /* reT2T: no barrier between those of one run */
 bool RESOT_RingWrite(SDL_GPUCommandBuffer *c, SDL_GPUBuffer *b, Uint32 off, const void *data, Uint32 bytes); /* reWW */
+void RESOT_RingRead(SDL_GPUCommandBuffer *c, SDL_GPUBuffer *b, Uint32 off, Uint32 bytes); /* reWW */
 #endif
+/* reT2T: whether what this entry stored is still there: its part has not come round again */
+static inline int ng_res_live(const NvDirectResident *r) { return s_ng.res_generation-r->generation<s_ng.res_parts; }
 static void ng_resident_init(void)
 {
-    SDL_GPUBufferCreateInfo vb={SDL_GPU_BUFFERUSAGE_VERTEX,NG_RES_VB_BYTES,0};
-    SDL_GPUBufferCreateInfo ib={SDL_GPU_BUFFERUSAGE_INDEX,NG_RES_IB_BYTES,0};
+    const char *parts=getenv("RESOT_RES_PARTS"), *mb=getenv("RESOT_RES_MB");
+    uint32_t vbytes=mb && atoi(mb)>0 && ((uint32_t)atoi(mb)<<20)<NG_RES_VB_BYTES ? (uint32_t)atoi(mb)<<20 : NG_RES_VB_BYTES;
+    uint32_t ibytes=vbytes/(NG_RES_VB_BYTES/NG_RES_IB_BYTES);
+    SDL_GPUBufferCreateInfo vb={SDL_GPU_BUFFERUSAGE_VERTEX,vbytes,0};
+    SDL_GPUBufferCreateInfo ib={SDL_GPU_BUFFERUSAGE_INDEX,ibytes,0};
     SDL_GPUTransferBufferCreateInfo ti={SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,1u<<20,0};
     s_ng.res_vertices=SDL_CreateGPUBuffer(s_ng.device,&vb);
     s_ng.res_indices=SDL_CreateGPUBuffer(s_ng.device,&ib);
     s_ng.res_transfer=SDL_CreateGPUTransferBuffer(s_ng.device,&ti);
     s_ng.res_transfer_size=ti.size;
-    s_ng.res_generation=1;
+    s_ng.res_parts=parts && atoi(parts)>0 && atoi(parts)<=64 ? (uint32_t)atoi(parts) : NG_RES_PARTS;
+    s_ng.res_vpart=(vbytes/s_ng.res_parts)&~127u; s_ng.res_ipart=(ibytes/s_ng.res_parts)&~127u;
+    s_ng.res_generation=s_ng.res_parts;     /* its part is 0, and an entry's 0 ("never stored") is too old */
     if(!s_ng.res_vertices || !s_ng.res_indices || !s_ng.res_transfer) {
         fprintf(stderr,"[DIRECT] no resident buffers (%s): draws stay in the ring\n",SDL_GetError());
         s_ng.res_vertices=NULL;
@@ -3456,9 +3737,9 @@ static void ng_resident_flush(void)
     for(uint32_t i=0;i<s_ng.res_upload_count;i++) {
         const NgResidentUpload *u=&s_ng.res_uploads[i];
         SDL_GPUBufferRegion dst={s_ng.res_vertices,u->vertex_offset,u->vertex_bytes};
-        RESOT_UploadHostToGPUBuffer(copy,s_ng.res_upload+u->staged,&dst);
+        (i ? RESOT_UploadHostToGPUMore : RESOT_UploadHostToGPUBuffer)(copy,s_ng.res_upload+u->staged,&dst);
         dst.buffer=s_ng.res_indices; dst.offset=u->index_offset; dst.size=u->index_bytes;
-        RESOT_UploadHostToGPUBuffer(copy,s_ng.res_upload+u->staged+u->vertex_bytes,&dst);
+        (i ? RESOT_UploadHostToGPUMore : RESOT_UploadHostToGPUBuffer)(copy,s_ng.res_upload+u->staged+u->vertex_bytes,&dst);
     }
     SDL_EndGPUCopyPass(copy);
     (void)mapped;
@@ -3519,11 +3800,12 @@ static void ng_encode_job(NgJob *j, NgEncCtx *x)
     void *mapped;
     uint32_t staged;
     s_ng.stat_flushes++;
-    s_ng.last_cslot = s_ng.last_pslot = -1; /* reWW: this job's own pools */
+    s_ng.last_cslot = s_ng.last_pslot = s_ng.last_fslot = -1; /* reWW: this job's own pools */
     if (x->ended_count > NG_VIS_EVENTS) NG_END_PASS();
     ng_boot_stage(8,"first guest queue flush begin"); /* RE-SoT */
     for (i = 0; i < j->queued_count; i++) {
         const NgPipelineKey *key = &j->queued[i].key;
+        if (i && ready[i-1] && !reference_draw[i-1] && !memcmp(key,&j->queued[i-1].key,sizeof *key)) { ready[i] = ready[i-1]; continue; } /* reT2T */
         ready[i] = ng_pipeline_raw(key,1);
         if (!ready[i] && !s_ng_compact_pipelines && (key->translated_vs || key->specialized_ps)) {
             NgPipelineKey reference = *key;
@@ -3762,6 +4044,7 @@ static void ng_encode_job(NgJob *j, NgEncCtx *x)
             SDL_SetGPUScissor(x->pass,&draw->sc);
         if (!bound_dynamic || memcmp(&bound_dynamic->blend,&draw->blend,sizeof draw->blend))
             SDL_SetGPUBlendConstants(x->pass,draw->blend);
+        if (draw->key.stencil) SDL_SetGPUStencilReference(x->pass,(Uint8)draw->stencil_ref); /* reT2T */
         bound_dynamic = draw;
         if (!bound_textures || memcmp(bound_textures->textures,draw->textures,sampler_count*sizeof draw->textures[0])) {
             SDL_BindGPUFragmentSamplers(x->pass,0,draw->textures,sampler_count);
@@ -3774,15 +4057,15 @@ static void ng_encode_job(NgJob *j, NgEncCtx *x)
             SDL_PushGPUVertexUniformData(s_ng.cmd,0,&draw->vc,64);
             memcpy(&s_ng.last_vc,&draw->vc,64); s_ng.vc_valid = 1;
         }
-        if (!s_ng.pc_valid || memcmp(&s_ng.last_pc,&draw->pc,sizeof draw->pc)) {
-            SDL_PushGPUFragmentUniformData(s_ng.cmd,0,&draw->pc,sizeof draw->pc);
-            s_ng.last_pc = draw->pc; s_ng.pc_valid = 1;
+        if (!s_ng.pc_valid || s_ng.last_fslot != (int)draw->fslot) {
+            SDL_PushGPUFragmentUniformData(s_ng.cmd,0,&j->fpool[draw->fslot],sizeof j->fpool[0]);
+            s_ng.last_fslot = (int)draw->fslot; s_ng.pc_valid = 1;
         }
 #if defined(__SWITCH__)
         {   /* reWW diag: RESOT_DRAW_LIST */
             extern int g_resot_draw_list; extern char g_resot_draw_label[256];
             if (g_resot_draw_list) {
-                const HwPsConst *pc = &draw->pc;
+                const HwPsConst *pc = &j->fpool[draw->fslot];
                 int at = snprintf(g_resot_draw_label,sizeof g_resot_draw_label,"sh%u sp%d at%u/%x prog %x ctl %x fin %08X/%08X",
                     draw->key.shader,draw->key.specialized_ps != NULL,pc->atest[0],pc->atest[1],pc->ctl[1],pc->ctl[0],pc->ctl[2],pc->ctl[3]);
                 for (uint32_t k = 0; k < (pc->ctl[0]&15) && k < 4 && at > 0 && at < 220; k++)
@@ -3798,11 +4081,17 @@ static void ng_encode_job(NgJob *j, NgEncCtx *x)
                  * (3 KB to uncached memory per draw was the largest copy left,
                  * console run 20). Interpreter pipelines read them all. */
                 int full = reference_pipeline || !draw->key.translated_vs || !draw->key.translated_vs->shader;
-                uint32_t clen = full || !draw->cbytes ? (uint32_t)sizeof j->cpool[0] : draw->cbytes;
-                if (s_ng.last_cslot != (int)draw->cslot || clen > s_ng.last_clen) {
-                    SDL_PushGPUVertexUniformData(s_ng.cmd,1,j->cpool[draw->cslot],clen);
+                uint32_t clen = full || !draw->cbytes ? (uint32_t)sizeof j->cpool[0] : draw->cdense ? draw->cdense * 16u : draw->cbytes;
+                if (s_ng.last_cslot != (int)draw->cslot || clen > s_ng.last_clen || (draw->cdense && s_ng.last_cfull != full)) {
+                    const float *from = (const float *)j->cpool + 4 * (size_t)draw->cslot;
+                    static float all[NV2A_VSH_CONSTANTS][4];
+                    if (draw->cdense && full) { /* reT2T: the interpreter wants them in their registers; the program reads no others */
+                        for (uint32_t k = 0; k < draw->cdense; k++) memcpy(all[draw->key.translated_vs->map[k]], from + 4 * k, 16);
+                        from = all[0];
+                    }
+                    SDL_PushGPUVertexUniformData(s_ng.cmd,1,from,clen);
                     s_ng.last_cslot = (int)draw->cslot;
-                    s_ng.last_clen = clen;
+                    s_ng.last_clen = clen; s_ng.last_cfull = full;
                 }
             }
             /* RE-SoT: ng_pipeline acquired the worker's ready publication;
@@ -3810,9 +4099,15 @@ static void ng_encode_job(NgJob *j, NgEncCtx *x)
              * consume constants only, so omit the interpreter program UBO. */
             if ((reference_pipeline || !draw->key.translated_vs || !draw->key.translated_vs->shader) &&
                 s_ng.last_pslot != (int)draw->pslot) {
-                SDL_PushGPUVertexUniformData(s_ng.cmd,2,j->ppool[draw->pslot],draw->pcount*16);
-                s_ng.last_pslot = (int)draw->pslot;
+                SDL_PushGPUVertexUniformData(s_ng.cmd,2,draw->pslot == NG_PSLOT_OWN ? draw->key.translated_vs->words : j->ppool[draw->pslot][0],draw->pcount*16);
+                s_ng.last_pslot = draw->pslot == NG_PSLOT_OWN ? -1 : (int)draw->pslot;
             }
+#if defined(__SWITCH__)
+            if (draw->reused_geometry && !draw->resident) { /* reWW: the ring must not be written there before this is drawn */
+                RESOT_RingRead(s_ng.cmd,s_ng.vertices,draw->offset,draw->reused_bytes);
+                RESOT_RingRead(s_ng.cmd,s_ng.indices,draw->first_index*2,draw->index_count*2);
+            }
+#endif
             SDL_DrawGPUIndexedPrimitives(x->pass,draw->index_count,1,
                 draw->first_index+(draw->reused_geometry?0:j->index_offset/2),
                 draw->key.raw_streams ? 0 : /* RE-SoT (run 32): bound at the streams' places */
@@ -3823,6 +4118,12 @@ static void ng_encode_job(NgJob *j, NgEncCtx *x)
         ng_boot_stage(64,"first guest draw encoded"); /* RE-SoT */
     }
     NG_SECT_END(NG_SECT_ENCODE);
+#if defined(__SWITCH__)
+    if (staged && s_ng.cmd) { /* reWW: this run's own bytes: a submission in between gave its last draws another command buffer */
+        RESOT_RingRead(s_ng.cmd,s_ng.vertices,j->vertex_offset,j->queued_bytes);
+        RESOT_RingRead(s_ng.cmd,s_ng.indices,j->index_offset,j->queued_index_bytes);
+    }
+#endif
     /* Methods after the last draw: the segment still open counts for them. */
     if (x->query && next_event < j->vis_event_count) {
         s_ng_visibility.api->end(s_ng.cmd,x->query->query); x->ended_queries[x->ended_count++] = x->query->query; x->query = NULL;
@@ -3832,13 +4133,28 @@ static void ng_encode_job(NgJob *j, NgEncCtx *x)
         ng_visibility_apply(e->method,e->value,e->stamp);
     }
 }
+static uint32_t s_ng_queue_serial = 1; /* reT2T: which run of the queue this is (ng_join, s_same.pc_serial) */
+/* reT2T: fragment constants are made in the queue's next free place, and belong to it once kept. A flush in between
+ * (a changed picture) goes on with another queue: then they are copied there. */
+static HwPsConst *ng_pc_begin(void)
+{
+    HwPsConst *pc = &s_ng.fpool[s_ng.fcount];
+    memset(pc, 0, sizeof *pc);
+    return pc;
+}
+static uint32_t ng_pc_keep(const HwPsConst *pc)
+{
+    if (pc != &s_ng.fpool[s_ng.fcount]) s_ng.fpool[s_ng.fcount] = *pc;
+    return s_ng.fcount++;
+}
 /* reWW: the queue as a job: its place in the rings, and the clears waiting on its
  * targets (taken here, on the executor, which owns the surfaces). */
 static void ng_job_make(NgJob *j, int resident)
 {
     uint32_t i;
+    s_ng_queue_serial++;
     j->queued = s_ng.queued; j->queued_vertices = s_ng.queued_vertices; j->queued_indices = s_ng.queued_indices;
-    j->cpool = s_ng.cpool; j->ppool = s_ng.ppool; j->vis_events = s_ng.vis_events;
+    j->cpool = s_ng.cpool; j->ppool = s_ng.ppool; j->fpool = s_ng.fpool; j->vis_events = s_ng.vis_events;
     j->queued_count = s_ng.queued_count; j->queued_bytes = s_ng.queued_bytes;
     j->queued_index_bytes = s_ng.queued_index_bytes; j->vis_event_count = s_ng.vis_event_count;
     j->resident = resident; j->nclears = 0;
@@ -3872,7 +4188,7 @@ static void ng_job_make(NgJob *j, int resident)
     s_ng.queued_count = s_ng.queued_bytes = s_ng.queued_index_bytes = 0;
     s_ng.vis_event_count = 0;
     /* RE-SoT: pool slots are reused by the next run; force fresh snapshots. */
-    s_ng.ccount = s_ng.pcount = 0;
+    s_ng.ccount = s_ng.pcount = s_ng.fcount = 0;
 }
 /* Holds s_enc.lock on entry and return; the job at head is nobody's. */
 static void ng_enc_run_head(int worker)
@@ -3976,7 +4292,7 @@ static void ng_enc_kick(void)
     ng_job_make(j,0);
     n = &s_enc.jobs[(s_enc.tail+1)%NG_ENC_SETS];
     s_ng.queued = n->queued; s_ng.queued_vertices = n->queued_vertices; s_ng.queued_indices = n->queued_indices;
-    s_ng.cpool = n->cpool; s_ng.ppool = n->ppool; s_ng.vis_events = s_enc.vis[(s_enc.tail+1)%NG_ENC_SETS];
+    s_ng.cpool = n->cpool; s_ng.ppool = n->ppool; s_ng.fpool = n->fpool; s_ng.vis_events = s_enc.vis[(s_enc.tail+1)%NG_ENC_SETS];
     SDL_LockMutex(s_enc.lock);
     __atomic_store_n(&s_enc.tail,s_enc.tail+1,__ATOMIC_RELEASE);
     SDL_SignalCondition(s_enc.work);
@@ -4003,21 +4319,46 @@ static void ng_flush_draws_body(void)
     }
     s_enc.kick_color = s_enc.kick_depth = NULL;
 }
+static void ng_geometry_expire(void) /* what the geometry cache holds is stored afresh at its next use */
+{
+    if(++s_ng.geometry_generation==0) {
+        resot_geometry_destroy(&s_ng.geometry); s_ng.geometry_generation=1;
+    }
+}
 /* RE-SoT: flush all references before cycling either append ring. Cached
- * ranges survive submissions/frames, but never a storage generation change. */
+ * ranges survive submissions/frames, but never a storage generation change.
+ * reWW: the ring is written in place by the CPU (RESOT_RingWrite), so "cycling" is starting again at 0 over the bytes of the last lap, and frames
+ * in flight may still draw cached meshes from there. In a lap's last quarter everything drawn again is therefore stored afresh once: whatever the
+ * frames around the wrap read then lies three quarters of a lap ahead of the writing. RESOT_RingRead is the guarantee behind it.
+ * RESOT_RING_READS=0: without both; RESOT_TEST_RING_KB=<n> (a test): laps of n KB of vertices and n/8 KB of indices. */
 static void ng_queue_reserve(uint32_t vertices,uint32_t indices)
 {
+    uint32_t vb=HW_VB_BYTES, ib=HW_IB_BYTES;
+#if defined(__SWITCH__)
+    static int reads=-1; static uint32_t test;
+    if(reads<0) {
+        const char *e=getenv("RESOT_RING_READS"), *t=getenv("RESOT_TEST_RING_KB");
+        reads=!(e && *e=='0'); test=t?(uint32_t)strtoul(t,NULL,10)<<10:0;
+        if(test>HW_VB_BYTES) test=0;
+    }
+    if(__builtin_expect(test!=0,0)) { vb=test; ib=test/8<HW_IB_BYTES?test/8:HW_IB_BYTES; }
+#endif
     s_ng.queued_bytes=(s_ng.queued_bytes+127u)&~127u;
     if(s_ng.queued_count==NG_DRAW_QUEUE || s_ng.queued_bytes+vertices>HW_VB_BYTES ||
        s_ng.queued_index_bytes+indices>HW_IB_BYTES) ng_flush_draws();
-    if(((s_ng.vertex_offset+127u)&~127u)+s_ng.queued_bytes+vertices>HW_VB_BYTES ||
-       s_ng.index_offset+s_ng.queued_index_bytes+indices>HW_IB_BYTES) {
+    if(((s_ng.vertex_offset+127u)&~127u)+s_ng.queued_bytes+vertices>vb ||
+       s_ng.index_offset+s_ng.queued_index_bytes+indices>ib) {
         ng_flush_draws();
         s_ng.vertex_offset=s_ng.index_offset=0;
-        if(++s_ng.geometry_generation==0) {
-            resot_geometry_destroy(&s_ng.geometry); s_ng.geometry_generation=1;
-        }
+        s_ng.geometry_late=0;
+        ng_geometry_expire();
     }
+#if defined(__SWITCH__)
+    else if(!s_ng.geometry_late && reads && (s_ng.vertex_offset>vb/4*3 || s_ng.index_offset>ib/4*3)) {
+        s_ng.geometry_late=1;
+        ng_geometry_expire();
+    }
+#endif
 }
 static void ng_queue_alloc(void);
 static void ng_draw_state(NgSurface *s, SDL_GPUTexture *depth, NgDraw *out);
@@ -4033,9 +4374,9 @@ static int ng_fx_skip(const NgSurface *s)
     if (m < 0) { const char *e = getenv("RESOT_FX_SKIP"); m = e ? atoi(e) : 0; }
     if (!m || !t->valid || s->w != 640) return 0;
     so = s->offset & 0x0FFFFFFFu; to = t->offset & 0x0FFFFFFFu;
-    if ((m & 1) && so == 0x0078D000u && to != 0x0078D000u && t->width == 640 && s_gpu.clip_w == 640) return 1;
-    if ((m & 2) && so != 0x0078D000u && to == 0x0078D000u && t->width == 640) return 1;
-    if ((m & 4) && so != 0x0078D000u && to >= 0x0078D000u && to < 0x008C0000u && t->width <= 160) return 1;
+    if ((m & 1) && so == REWW_GLOW_BASE && to != REWW_GLOW_BASE && t->width == 640 && s_gpu.clip_w == 640) return 1;
+    if ((m & 2) && so != REWW_GLOW_BASE && to == REWW_GLOW_BASE && t->width == 640) return 1;
+    if ((m & 4) && so != REWW_GLOW_BASE && to >= REWW_GLOW_BASE && to < REWW_GLOW_END && t->width <= 160) return 1;
     return 0;
 }
 /* reWW diag: RESOT_GLOW_SNAP=1 copies the 640-wide 8078D000 host image at the frame's
@@ -4051,10 +4392,10 @@ static void ng_glow_snap(const NgSurface *s)
     if (on < 0) { const char *e = getenv("RESOT_GLOW_SNAP"); on = e && *e == '1'; }
     if (!on || !t->valid || s->w != 640 || s_glow_snap_frame == s_hw.frame) return;
     so = s->offset & 0x0FFFFFFFu; to = t->offset & 0x0FFFFFFFu;
-    if (so == 0x0078D000u || to < 0x0078D000u || to >= 0x008C0000u || t->width > 160) return;
+    if (so == REWW_GLOW_BASE || to < REWW_GLOW_BASE || to >= REWW_GLOW_END || t->width > 160) return;
     for (i = 0; i < HW_MAX_SURFACES; i++) {
         const NgSurface *c = &s_ng.surfaces[i];
-        if (c->color && (c->offset & 0x0FFFFFFFu) == 0x0078D000u && c->w == 640) g = c;
+        if (c->color && (c->offset & 0x0FFFFFFFu) == REWW_GLOW_BASE && c->w == 640) g = c;
     }
     if (!g) return;
     s_glow_snap_frame = s_hw.frame;
@@ -4077,9 +4418,109 @@ static void ng_glow_snap(const NgSurface *s)
         SDL_EndGPUCopyPass(copy);
     }
 }
+/* reT2T: the vertices of a draw at the end of the queue's */
+static void ng_put_vertices(const HwVertex *vertices, uint32_t count)
+{
+    HwVertex *v = (HwVertex *)(s_ng.queued_vertices+s_ng.queued_bytes);
+    memcpy(v,vertices,count*sizeof *v);
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+    {   /* reWW (console run 15, glow band along the top at 80-90%): Xbox D3D nudges
+         * pre-transformed 2D by 1/32 pixel (WW's glow levels: 0.031..80.031); the NV2A
+         * snaps positions to a 1/16 grid, so at 1x the nudge never changes coverage.
+         * Scaled, (e + 1/32) * f can pass a host pixel centre that e * f does not: at
+         * about a third of the scale steps the first host row/column of a glow level
+         * was left undrawn, kept an older picture, and the bloom stretched it over the
+         * screen. Snap flat (w = 1) positions down to the 1/16 grid before scaling, as
+         * the NV2A does. RESOT_SUBPIXEL_SNAP=0 = old. */
+        static int snap = -1;
+        if (snap < 0) { const char *e = getenv("RESOT_SUBPIXEL_SNAP"); snap = !(e && *e == '0'); }
+        if (snap) {
+            uint32_t k;
+            for (k = 0; k < count; k++)
+                if (fabsf(v[k].pos[3] - 1.0f) < 0.0001f) {
+                    v[k].pos[0] = floorf(v[k].pos[0] * 16.0f) * 0.0625f;
+                    v[k].pos[1] = floorf(v[k].pos[1] * 16.0f) * 0.0625f;
+                }
+        }
+    }
+#endif
+    s_ng.queued_bytes += count*(uint32_t)sizeof *v;
+}
+/* reT2T: neighbouring draws of processor-made vertices with the same state in every respect are one draw. A line of
+ * text is one Begin/End per letter, ~150 a frame in play and ~400 in the menu, and each cost what a mesh costs: target,
+ * four texture lookups, constants, combiner, pipeline and a draw call. Compared by value: every register a draw reads
+ * outside its vertices, so nothing has to be tracked. The one before must still be the queue's last draw, with no
+ * visibility event since, and must not read a drawn picture (the next one could need its own copy of it). Triangles keep their order inside one draw, so the picture is the same. RESOT_JOIN_DRAWS=0
+ * draws each on its own. */
+static struct { uint32_t valid, serial, count, events, bytes; uint8_t state[1536]; } s_join;
+static uint32_t ng_join_state(uint8_t *to)
+{
+    uint8_t *p = to;
+#define SPAN(from, end) do { size_t n_ = (size_t)((const uint8_t *)(end) - (const uint8_t *)(from)); memcpy(p, (from), n_); p += n_; } while (0)
+    const uint32_t w[10] = {s_gpu.prim, s_gpu.idx_count, s_hw.front_face, s_hw.cull_enable, s_hw.cull_face, (uint32_t)s_hw.batch_full_width,
+                            (uint32_t)s_hw.batch_projected_screen, (uint32_t)s_hw.batch_hud, (uint32_t)s_hw.batch_projected_2d, (uint32_t)s_hw.batch_debug};
+    memcpy(p, w, sizeof w); p += sizeof w;
+    SPAN(&s_gpu.color_offset, &s_gpu.drawn_offset);     /* target, shadow compare, stencil */
+    SPAN(&s_gpu.clip_x, &s_gpu.clear_color);
+    SPAN(&s_gpu.blend_enable, &s_gpu.zpass_count);      /* blend, colour mask, pixel counting */
+    SPAN(&s_gpu.texs[0], &s_gpu.xf_mode);               /* textures, combiners, clip planes, alpha test, fog */
+    SPAN(&s_gpu.depth_test, &s_gpu + 1);                /* depth, polygon offset */
+#undef SPAN
+    return (uint32_t)(p - to);
+}
+static int ng_join(const HwVertex *vertices, uint32_t count)
+{
+    static int on = -1;
+    static uint8_t now[sizeof s_join.state];
+    uint32_t n, bytes = count*(uint32_t)sizeof(HwVertex);
+    NgDraw *d;
+    if (on < 0) {
+        const char *e = getenv("RESOT_JOIN_DRAWS");
+        on = !(e && *e == '0') && (size_t)((const uint8_t *)&s_gpu.xf_mode - (const uint8_t *)&s_gpu.texs[0]) < sizeof now - 512;
+    }
+    if (!on) return 0;
+    n = ng_join_state(now);
+    if (s_join.valid && s_join.serial == s_ng_queue_serial && s_ng.queued_count && s_join.count == s_ng.queued_count &&
+        s_join.events == s_ng.vis_event_count && s_join.bytes == s_ng.queued_bytes &&
+        ((s_ng.vertex_offset+127u)&~127u)+s_ng.queued_bytes+bytes <= HW_VB_BYTES && !memcmp(now,s_join.state,n)) {
+        d = &s_ng.queued[s_ng.queued_count-1];
+        ng_put_vertices(vertices,count);
+        d->count += count;
+        s_join.bytes = s_ng.queued_bytes;
+        s_hw_stat_joined++;
+        s_ng.guest_draws++; s_hw.draws++; s_hw.cpu_vsh_batches++; s_hw.tris += count/3;
+        s_gpu.tris_drawn += count/3; s_gpu.xf_drawn += count/3;
+        return 1;
+    }
+    {   /* RESOT_JOIN_LOG=1: what kept the last 2000 from joining: which test, and the first bytes that differ */
+        static int log = -1; static uint32_t why[6], seen, where[8], many[8];
+        if (log < 0) { const char *e = getenv("RESOT_JOIN_LOG"); log = e && *e == '1'; }
+        if (log) {
+            uint32_t w = !s_join.valid ? 0 : s_join.serial != s_ng_queue_serial ? 1 : !s_ng.queued_count || s_join.count != s_ng.queued_count ? 2 :
+                         s_join.events != s_ng.vis_event_count ? 3 : s_join.bytes != s_ng.queued_bytes ? 4 : 5;
+            why[w]++;
+            if (w == 5) for (uint32_t k = 0; k < n; k++) if (now[k] != s_join.state[k]) {
+                uint32_t q; k &= ~3u;
+                for (q = 0; q < 8 && many[q] && where[q] != k; q++) {}
+                if (q < 8) { where[q] = k; many[q]++; }
+                break;
+            }
+            if (++seen >= 2000) {
+                fprintf(stderr, "[JOIN] of %u: none open %u, other run %u, other draw between %u, visibility %u, bytes %u, state %u; first difference at", seen, why[0], why[1], why[2], why[3], why[4], why[5]);
+                for (uint32_t q = 0; q < 8 && many[q]; q++) fprintf(stderr, " %u:%u", where[q], many[q]);
+                fprintf(stderr, " (texs at %u)\n", (uint32_t)(40 + ((uint8_t *)&s_gpu.drawn_offset - (uint8_t *)&s_gpu.color_offset) + ((uint8_t *)&s_gpu.clear_color - (uint8_t *)&s_gpu.clip_x) + ((uint8_t *)&s_gpu.zpass_count - (uint8_t *)&s_gpu.blend_enable)));
+                memset(why, 0, sizeof why); memset(many, 0, sizeof many); seen = 0;
+            }
+        }
+    }
+    memcpy(s_join.state,now,n);
+    s_join.valid = 0;   /* until this draw is in the queue (ng_draw) */
+    return 0;
+}
 static void ng_draw(const HwVertex *vertices, uint32_t count)
 {
     ng_boot_stage(1,"first guest resources begin (CPU-transformed vertices)"); /* RE-SoT */
+    if (ng_join(vertices,count)) return; /* reT2T */
     NgSurface *s = ng_surface();
     SDL_GPUTexture *depth;
     NgDraw draw = {0};
@@ -4090,7 +4531,7 @@ static void ng_draw(const HwVertex *vertices, uint32_t count)
     { /* reWW diag: RESOT_GLOWPOS on the CPU-vertex path */
         static int gp = -2, gpn;
         if (gp == -2) { const char *e = getenv("RESOT_GLOWPOS"); gp = e ? atoi(e) : 0; }
-        if (gp > 0 && gpn < gp && (s->offset & 0x0FFFFFFFu) == 0x0078D000u && s_gpu.clip_w < 640) {
+        if (gp > 0 && gpn < gp && (s->offset & 0x0FFFFFFFu) == REWW_GLOW_BASE && s_gpu.clip_w < 640) {
             char buf[600]; int L; uint32_t k;
             gpn++;
             L = snprintf(buf, sizeof buf, "[GLOWPOS] cpu f%u n%u prim %u clip %u,%u %ux%u surf %ux%u sc %u t0 %08X %ux%u:",
@@ -4107,12 +4548,13 @@ static void ng_draw(const HwVertex *vertices, uint32_t count)
     /* RE-SoT: align after preceding compact program vertices. */
     ng_queue_reserve(bytes,0); /* RE-SoT: CPU fallback draws can also exhaust the shared rings. */
     depth = ng_depth(s);
-    ng_constants(s,&draw.vc,&draw.pc,draw.textures);
+    draw.pc = ng_pc_begin();
+    ng_constants(s,&draw.vc,draw.pc,draw.textures);
     ng_boot_stage(4,"first guest textures/constants ready"); /* RE-SoT */
     ng_queue_reserve(bytes,0); /* RE-SoT: texture uploads may flush the preceding run. */
     ng_draw_state(s,depth,&draw);
     { int simple = ng_simple_combiner(); draw.key.shader = simple ? (simple == 2 ? 8 : 6) : 0; } /* RE-SoT: same fragment specialization on fallback vertices. */
-    draw.key.specialized_ps=draw.key.shader==0 ? ng_specialized_ps(&draw.pc) : ng_short_simple_ps(&draw.pc); /* RE-SoT; reWW */
+    draw.key.specialized_ps=draw.key.shader==0 ? ng_specialized_ps(draw.pc) : ng_short_simple_ps(draw.pc); /* RE-SoT; reWW */
     s_ng.spec_ps_draws+=draw.key.specialized_ps!=0; /* RE-SoT */
     ng_fs_diag(&draw,count,"CPU-vertex"); /* RE-SoT: big hall diagnostic */
     { /* reWW: RESOT_MOVIE_DIAG=1: what the movie quad samples (tex0 640x480), once a second. */
@@ -4138,32 +4580,14 @@ static void ng_draw(const HwVertex *vertices, uint32_t count)
     }
     s_ng.guest_draws++; if (draw.key.shader >= 5) s_ng.simple_draws++;
     draw.offset = s_ng.queued_bytes; draw.count = count;
-    memcpy(s_ng.queued_vertices+s_ng.queued_bytes,vertices,bytes);
-#if defined(REWW_RUNTIME) && REWW_RUNTIME
-    {   /* reWW (console run 15, glow band along the top at 80-90%): Xbox D3D nudges
-         * pre-transformed 2D by 1/32 pixel (WW's glow levels: 0.031..80.031); the NV2A
-         * snaps positions to a 1/16 grid, so at 1x the nudge never changes coverage.
-         * Scaled, (e + 1/32) * f can pass a host pixel centre that e * f does not: at
-         * about a third of the scale steps the first host row/column of a glow level
-         * was left undrawn, kept an older picture, and the bloom stretched it over the
-         * screen. Snap flat (w = 1) positions down to the 1/16 grid before scaling, as
-         * the NV2A does. RESOT_SUBPIXEL_SNAP=0 = old. */
-        static int snap = -1;
-        if (snap < 0) { const char *e = getenv("RESOT_SUBPIXEL_SNAP"); snap = !(e && *e == '0'); }
-        if (snap) {
-            HwVertex *v = (HwVertex *)(s_ng.queued_vertices + s_ng.queued_bytes);
-            uint32_t k;
-            for (k = 0; k < count; k++)
-                if (fabsf(v[k].pos[3] - 1.0f) < 0.0001f) {
-                    v[k].pos[0] = floorf(v[k].pos[0] * 16.0f) * 0.0625f;
-                    v[k].pos[1] = floorf(v[k].pos[1] * 16.0f) * 0.0625f;
-                }
-        }
-    }
-#endif
-    s_ng.queued_bytes += bytes;
+    ng_put_vertices(vertices,count);
+    draw.fslot = ng_pc_keep(draw.pc);
     s_ng.queued[s_ng.queued_count++] = draw;
     ng_mark(s); s_hw.draws++; s_hw.cpu_vsh_batches++; s_hw.tris += count/3;
+    s_join.serial = s_ng_queue_serial; s_join.count = s_ng.queued_count; /* reT2T: the next one may join it (ng_join) */
+    s_join.events = s_ng.vis_event_count; s_join.bytes = s_ng.queued_bytes; s_join.valid = 1;
+    for (uint32_t i = 0; i < 4; i++) /* one that reads a drawn picture may have to see what the draw before it left there */
+        if (s_gpu.texs[i].valid && (s_gpu.rc_seen ? s_gpu.rc.stage_program >> (5*i) & 31u : !i) && ng_surface_may_hold(s_gpu.texs[i].offset)) s_join.valid = 0;
     s_gpu.tris_drawn += count/3; s_gpu.xf_drawn += count/3;
 }
 static void ng_queue_alloc(void)
@@ -4180,7 +4604,8 @@ static void ng_queue_alloc(void)
         j->queued = (NgDraw *)calloc(NG_DRAW_QUEUE,sizeof(NgDraw));
         j->cpool = calloc(NG_DRAW_QUEUE,sizeof *j->cpool);
         j->ppool = calloc(NG_DRAW_QUEUE,sizeof *j->ppool);
-        if (!j->queued_vertices || !j->queued_indices || !j->queued || !j->cpool || !j->ppool) {
+        j->fpool = calloc(NG_DRAW_QUEUE+1,sizeof *j->fpool);
+        if (!j->queued_vertices || !j->queued_indices || !j->queued || !j->cpool || !j->ppool || !j->fpool) {
             if (!i) ng_fail("draw queue allocation");
             s_enc.on = s_enc.allowed = 0; /* one set is enough without the encoder thread */
             fprintf(stderr,"[ENCODER] no memory for its buffers: off\n");
@@ -4189,7 +4614,7 @@ static void ng_queue_alloc(void)
     }
     c = &s_enc.jobs[0]; /* nothing was handed over yet: tail is 0 */
     s_ng.queued = c->queued; s_ng.queued_vertices = c->queued_vertices; s_ng.queued_indices = c->queued_indices;
-    s_ng.cpool = c->cpool; s_ng.ppool = c->ppool;
+    s_ng.cpool = c->cpool; s_ng.ppool = c->ppool; s_ng.fpool = c->fpool;
     if (!s_ng.vis_events) s_ng.vis_events = s_enc.vis[0];
 }
 #if RESOT_RUNTIME_RETAIL
@@ -4218,6 +4643,40 @@ static void ng_halo_near_miss(uint32_t w, uint32_t h, int depth, int querying)
         f[15],f[16],f[17],f[18],f[19],f[20],f[21],(unsigned)s_gpu.idx_count);
 }
 #endif
+/* reT2T: NV2A's stencil operations (OpenGL numbers) as SDL's. */
+static uint32_t ng_stencil_op(uint32_t op)
+{
+    switch (op) {
+    case 0: return SDL_GPU_STENCILOP_ZERO;
+    case 0x1E01: return SDL_GPU_STENCILOP_REPLACE;
+    case 0x1E02: return SDL_GPU_STENCILOP_INCREMENT_AND_CLAMP;
+    case 0x1E03: return SDL_GPU_STENCILOP_DECREMENT_AND_CLAMP;
+    case 0x150A: return SDL_GPU_STENCILOP_INVERT;
+    case 0x8507: return SDL_GPU_STENCILOP_INCREMENT_AND_WRAP;
+    case 0x8508: return SDL_GPU_STENCILOP_DECREMENT_AND_WRAP;
+    default: return SDL_GPU_STENCILOP_KEEP; /* 0x1E00 */
+    }
+}
+/* reT2T: the stencil test was never drawn. T2T has two material modes (0x000C4E10): 1 marks the pixels it draws (ALWAYS,
+ * count up), 2 draws only on marked ones (reference 0 LESS than the count) and counts down; 0x0043B689..0x0043B71F draws a
+ * see-through part of a figure like that, once in each mode. RESOT_STENCIL=0: as before. */
+static void ng_stencil_state(NgPipelineKey *key, NgDraw *out)
+{
+    static int on = -1; static unsigned told;
+    if (on < 0) { const char *e = getenv("RESOT_STENCIL"); on = !(e && *e == '0'); }
+    s_ng_seen[1]++;
+    if (told < 8) {
+        told++;
+        fprintf(stderr, "[STENCIL] f%u draw: write %X func %X ref %X mask %X ops %X %X %X | prim %u n %u mask %08X blend %u %X/%X z %u/%X/%u t0 %08X %ux%u ctl %08X clear %08X%s\n", s_hw.frame,
+                s_gpu.st[0], s_gpu.st[1], s_gpu.st[2], s_gpu.st[3], s_gpu.st[4], s_gpu.st[5], s_gpu.st[6], s_gpu.prim, s_gpu.idx_count, s_gpu.color_mask, s_gpu.blend_enable,
+                s_gpu.blend_sfactor, s_gpu.blend_dfactor, s_gpu.depth_test, s_gpu.depth_func, s_gpu.depth_mask, s_gpu.texs[0].offset, s_gpu.texs[0].width, s_gpu.texs[0].height,
+                s_gpu.rc.control, s_gpu.zstencil_clear, on ? "" : " (off)");
+    }
+    if (!on) return;
+    key->stencil = 1u | (s_gpu.st[1] & 7) << 1 | ng_stencil_op(s_gpu.st[4]) << 4 | ng_stencil_op(s_gpu.st[5]) << 8 | ng_stencil_op(s_gpu.st[6]) << 12;
+    key->stencil_masks = (s_gpu.st[3] & 255) | (s_gpu.st[0] & 255) << 8;
+    out->stencil_ref = s_gpu.st[2] & 255;
+}
 /* RE-SoT: pipeline key, viewport and scissor of a guest draw (both kinds). */
 static void ng_draw_state(NgSurface *s, SDL_GPUTexture *depth, NgDraw *out)
 {
@@ -4227,6 +4686,7 @@ static void ng_draw_state(NgSurface *s, SDL_GPUTexture *depth, NgDraw *out)
     key.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
     key.mask = ((s_gpu.color_mask&0x10000) ? 1:0) | ((s_gpu.color_mask&0x100) ? 2:0) |
                ((s_gpu.color_mask&1) ? 4:0) | ((s_gpu.color_mask&0x1000000) ? 8:0);
+    if (s->zonly) key.mask = 0; /* reT2T: there is no colour target */
     key.blend = s_gpu.blend_enable && !(s_gpu.blend_sfactor == 1 && s_gpu.blend_dfactor == 0);
     key.src = s_gpu.blend_sfactor; key.dst = s_gpu.blend_dfactor; key.op = s_gpu.blend_equation;
     key.depth = depth ? 2 | (s_gpu.depth_test ? 1 : 0) : 0;
@@ -4237,6 +4697,7 @@ static void ng_draw_state(NgSurface *s, SDL_GPUTexture *depth, NgDraw *out)
         key.poly_scale = s_gpu.poly_scale; key.poly_bias = s_gpu.poly_bias; /* RE-SoT (run 32) */
         s_ng.poly_offset_draws++;
     }
+    if (s_gpu.st_test && depth) ng_stencil_state(&key, out); /* reT2T */
     float halo_max_depth = 1.0f;
     key.ccw = s_hw.front_face == 0x901;
     key.cull = s_hw.cull_enable && !s_hw.nocull ? s_hw.cull_face == 0x404 ? 2 : s_hw.cull_face == 0x405 ? 1 : 0 : 0;
@@ -4262,7 +4723,7 @@ static void ng_draw_state(NgSurface *s, SDL_GPUTexture *depth, NgDraw *out)
         if (on && n < 300 && s_gpu.prim == NV_PRIM_QUADS && s_gpu.blend_enable && s_gpu.blend_sfactor == 1 &&
             s_gpu.blend_dfactor == 1 && s_gpu.texs[0].valid &&
             ((s_gpu.texs[0].width == 64 && s_gpu.texs[0].height == 64) || (s_gpu.texs[0].width == 128 && s_gpu.texs[0].height == 128))) {
-            const float *c = out->pc.fac0[0];
+            const float *c = out->pc->fac0[0];
             int matched = hw_retail_halo(s->w,s->h,depth != NULL,s_ng.vis_queue_enabled);
             uint64_t sig = ((uint64_t)(uint32_t)(c[0] * 15.0f) << 40) ^ ((uint64_t)(uint32_t)(c[1] * 15.0f) << 32) ^
                            ((uint64_t)(uint32_t)(c[2] * 15.0f) << 24) ^ dma_resolve(s_gpu.texs[0].offset) ^
@@ -4289,7 +4750,7 @@ static void ng_draw_state(NgSurface *s, SDL_GPUTexture *depth, NgDraw *out)
          * its original image and visibility modulation, but reduce only
          * this final halo's emission (net 0.5x texture RGB). This is a
          * presentation adjustment, not a general combiner correction. */
-        hw_halo_emission(out->pc.fac0[0]);
+        hw_halo_emission(out->pc->fac0[0]);
     }
     else if (hw_retail_halo_probe(s->w,s->h,depth != NULL,s_ng.vis_queue_enabled))
         halo_max_depth = hw_halo_max_depth(); /* RE-SoT: same as D3D11. */
@@ -4305,10 +4766,10 @@ static void ng_draw_state(NgSurface *s, SDL_GPUTexture *depth, NgDraw *out)
         static int on = -1; static unsigned n; static uint64_t seen[96]; static unsigned nseen;
         if (on < 0) { const char *e = getenv("RESOT_GLOW_LOG"); on = e && *e == '1'; }
         if (on && n < 96) {
-            int into = (s->offset & 0x0FFFFFFFu) == 0x0078D000u, from = 0, k;
+            int into = (s->offset & 0x0FFFFFFFu) == REWW_GLOW_BASE, from = 0, k;
             for (k = 0; k < 4; k++)
-                if (s_gpu.texs[k].valid && (dma_resolve(s_gpu.texs[k].offset) & 0x0FFFFFF0u) >= 0x0078D000u &&
-                    (dma_resolve(s_gpu.texs[k].offset) & 0x0FFFFFFFu) < 0x008B9000u) from |= 1 << k;
+                if (s_gpu.texs[k].valid && (dma_resolve(s_gpu.texs[k].offset) & 0x0FFFFFF0u) >= REWW_GLOW_BASE &&
+                    (dma_resolve(s_gpu.texs[k].offset) & 0x0FFFFFFFu) < REWW_GLOW_END) from |= 1 << k;
             if (into || from) {
                 uint64_t sig = ((uint64_t)s_gpu.clip_x << 52) ^ ((uint64_t)s_gpu.clip_y << 40) ^ ((uint64_t)s_gpu.clip_w << 28) ^
                     ((uint64_t)s_gpu.clip_h << 16) ^ ((uint64_t)from << 12) ^ (s->offset & 0xFFFu) ^ ((uint64_t)s->w << 4) ^
@@ -4554,9 +5015,120 @@ static void ng_res_probe_hashes(NvDirectResident *r, const ResotGeometryKey *key
     uint32_t total = 0, k, sp, off, n, pos;
     for (k = 0; k < key->spans; k++) total += key->span[k].bytes;
     for (k = 0; k < 10; k++)
-        r->probe_hash[k] = total > 1024 && ng_res_probe_at(key, total, k, &sp, &off, &n, &pos)
-            ? ng_res_window_hash(r->source + pos, n) : 0;
+    {
+        const int there = total > 1024 && ng_res_probe_at(key, total, k, &sp, &off, &n, &pos);
+        r->probe_hash[k] = there ? ng_res_window_hash(r->source + pos, n) : 0;
+        r->probe_at[k] = there ? key->span[sp].offset + off : 0; r->probe_n[k] = there ? (uint8_t)n : 0;
+    }
+    /* reT2T: a small mesh has no probes: these hold its spans, addresses and lengths, so a check reads neither the key (two more lines)
+     * nor anything the drawing before could not ask for (ahead_mesh) */
+    if (total <= 1024) for (k = 0; k < key->spans && k < 8; k++) { r->probe_at[k] = key->span[k].offset; r->probe_hash[k] = key->span[k].bytes; }
 }
+/* ng_res_full_hash(mem, &r->key, NULL) of a small mesh */
+static inline uint64_t ng_res_small_hash(const uint8_t *mem, const NvDirectResident *r)
+{
+    uint64_t h = 0x84222325CBF29CE4ull;
+    for (uint32_t k = 0; k < 8 && r->probe_hash[k]; k++) {
+        h = (h ^ ng_res_span_hash(mem + r->probe_at[k], (uint32_t)r->probe_hash[k])) * 0x100000001B3ull;
+        h ^= h >> 32;
+    }
+    return h;
+}
+/* reT2T: a hash of everything ng_resident_key puts in a key: 64 bits, the second half over the first's words mixed with their
+ * neighbours. RESOT_KEY_CHECK=1 builds the key as well and compares. */
+#if defined(__ARM_FEATURE_CRC32)
+static inline uint64_t ng_resident_print(const uint8_t *inputs, uint32_t ninputs, uint32_t stride, uint32_t lo, uint32_t hi)
+{
+    uint32_t a = 0x9E3779B9u, b = 0x85EBCA6Bu;
+#define PRINT(x, y) do { uint64_t x_ = (x), y_ = (y); a = __crc32cd(a, x_); b = __crc32cd(b, y_ ^ x_ * 0x9E3779B97F4A7C15ull); } while (0)
+    PRINT(s_gpu.prim | (uint64_t)s_gpu.idx_count << 32, lo | (uint64_t)hi << 16 | (uint64_t)stride << 32 | (uint64_t)ninputs << 56);
+    for (uint32_t i = 0; i < ninputs; i++) {
+        const VertexAttr *at = &s_gpu.attr[inputs[i]];
+        PRINT(at->offset | (uint64_t)at->stride << 32, at->type | (uint64_t)at->size << 16 | (uint64_t)inputs[i] << 32);
+        if (!at->offset || !at->stride || !at->size) {
+            uint64_t v[2];
+            memcpy(v, s_gpu.imm_attr[inputs[i]], 16);
+            PRINT(v[0], v[1]);
+        }
+    }
+#undef PRINT
+    return (uint64_t)a << 32 | b;
+}
+static int ng_resident_quick(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_RESIDENT_QUICK"); on = !(e && *e == '0') && ng_res_probe_hash_on() && ng_res_full_hash_on(); }
+    return on;
+}
+/* The mesh of this list stored with this print, and still what the guest's memory holds: 1 (-1: the same, but to be stored anew, see
+ * ng_res_renew). 0 and *found: stored, but its bytes changed.
+ * Every frame a mesh is looked at in ten places of 64 bytes (reWW), and in full every 16 frames. One that has not changed for a
+ * second is looked at in three (its two ends and one of the others in turn; two when drawn again in the frame) and in full every 32:
+ * in 30 million draws of a tour through the whole game the full look never found what the ten places had missed. */
+static uint32_t ng_resident_ways(void);
+/* reT2T: a mesh still drawn whose part is one of the next two to be written: is it stored anew now? At most eight a frame, one run of them:
+ * each run of stores is a copy pass between the draws. */
+static int ng_res_renew(const NvDirectResident *r)
+{
+    static uint32_t frame, n;
+    if (s_ng.res_parts < 4 || s_ng.res_generation - r->generation < s_ng.res_parts - 2) return 0;
+    if (frame != s_ng_frame_id) { frame = s_ng_frame_id; n = 0; }
+    if (n >= 8 || (n && !s_ng.res_upload_count)) return 0;
+    n++; s_direct_res_renewed++;
+    return 1;
+}
+static int ng_resident_hit(NvDirectDraw *d, uint64_t print, NvDirectResident **res, int *found)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    NvDirectResident *r = NULL;
+    const uint32_t now = s_ng_frame_id;
+    *found = 0;
+    for (uint32_t k = 0, ways = d->more ? ng_resident_ways() : 1, at = d->way < ways ? d->way : 0; k < ways; k++, at = at + 1 < ways ? at + 1 : 0) {
+        NvDirectResident *t = at ? &d->more[at - 1] : &d->resident;
+        if (t->print == print && t->source && ng_res_live(t)) { r = t; if (d->way != at) d->way = at; break; }
+    }
+    if (!r) return 0;
+    *found = 1; *res = r;
+    {
+        static uint32_t every;
+        const int calm = now - r->since >= 60;
+        uint32_t e;
+        int full;
+        if (!every) {
+            const char *v = getenv("RESOT_RESIDENT_FULL_EVERY");
+            every = v && atoi(v) > 0 ? (uint32_t)atoi(v) : 16;
+            fprintf(stderr, "[DIRECT] resident meshes: full compare every %u frames (%u once unchanged for a second), probes between\n", every, every > 1 ? 2 * every : 1);
+        }
+        e = every > 1 && calm ? 2 * every : every;
+        full = e <= 1 || r->bytes <= 1024 || !r->full_frame || now - r->full_frame >= 2 * e || ((now + (uint32_t)((uintptr_t)r >> 6)) % e) == 0;
+        if (full && r->full_frame == now) full = 0;             /* once a frame is enough, small ones too */
+        s_direct_res_checks[full ? (r->bytes <= 1024 ? 0 : 1) : 2]++;
+        if (full) {
+            if ((r->bytes <= 1024 ? ng_res_small_hash(mem, r) : ng_res_full_hash(mem, &r->key, NULL)) != r->full_hash) {
+                if (r->full_frame && r->checked_frame == now - 1) s_direct_res_probe_miss++;
+                return 0;
+            }
+            r->full_frame = now;
+        } else if (r->bytes > 1024) {
+            uint8_t look[10];
+            uint32_t n = 0;
+            if (!calm) for (; n < 10; n++) look[n] = (uint8_t)n;
+            else {
+                look[n++] = 0; look[n++] = (uint8_t)(1 + ((now + d->count) & 7));
+                if (r->checked_frame != now) look[n++] = 9;
+            }
+            for (uint32_t k = 0; k < n; k++) {
+                const uint8_t *p = mem + r->probe_at[look[k]];
+                __builtin_prefetch(p); __builtin_prefetch(p + 63);
+            }
+            for (uint32_t k = 0; k < n; k++)
+                if (r->probe_n[look[k]] && ng_res_window_hash(mem + r->probe_at[look[k]], r->probe_n[look[k]]) != r->probe_hash[look[k]]) return 0;
+        } else if (ng_res_small_hash(mem, r) != r->full_hash) return 0;
+        r->checked_frame = now;
+    }
+    return ng_res_renew(r) ? -1 : 1;
+}
+#endif
 #endif
 static int ng_resident_valid(const NvDirectResident *r,const ResotGeometryKey *key)
 {
@@ -4565,7 +5137,7 @@ static int ng_resident_valid(const NvDirectResident *r,const ResotGeometryKey *k
     /* reWW: the key (372 bytes) is compared once, by ng_resident_way, whose "found"
      * is this function's only way in; comparing it again here was ~1% of the
      * executor (console run 4). */
-    if(!r->source || r->generation!=s_ng.res_generation) return 0;
+    if(!r->source || !ng_res_live(r)) return 0;
 #if defined(__ANDROID__)
     /* RE-SoT: compared in full once per frame. A mesh drawn several times in a
      * frame was compared byte for byte at every draw: about 4 MB a frame, the
@@ -4685,7 +5257,7 @@ static NvDirectResident *ng_resident_way(NvDirectDraw *d,const ResotGeometryKey 
     *found=0; *valid=0;
     for(uint32_t k=0;k<ways;k++) {
         NvDirectResident *r=k ? &d->more[k-1] : &d->resident;
-        if(!r->source || r->generation!=s_ng.res_generation) { if(!empty) empty=r; continue; }
+        if(!r->source || !ng_res_live(r)) { if(!empty) empty=r; continue; }
         (*valid)++;
         if(r->key.spans==key->spans && r->key.span[0].offset==key->span[0].offset &&
            !memcmp(&r->key,key,sizeof *key)) { *found=1; return r; }
@@ -4703,12 +5275,16 @@ static NvDirectResident *ng_resident_way(NvDirectDraw *d,const ResotGeometryKey 
  * cycles the buffers, so frames in flight keep what they read. */
 static int ng_resident_reserve(uint32_t vertices,uint32_t indices)
 {
+    uint32_t part=s_ng.res_generation%s_ng.res_parts;
     uint32_t vertex_at=(s_ng.res_vertex_used+127u)&~127u;
-    if(vertices>NG_RES_VB_BYTES || indices>NG_RES_IB_BYTES) return 0;
-    if(vertex_at+vertices>NG_RES_VB_BYTES || s_ng.res_index_used+indices>NG_RES_IB_BYTES) {
+    if(vertices>s_ng.res_vpart || indices>s_ng.res_ipart) return 0;
+    if(vertex_at+vertices>(part+1)*s_ng.res_vpart || s_ng.res_index_used+indices>(part+1)*s_ng.res_ipart) {
+        /* reT2T: on to the next part; what it held is lost (ng_res_live), the other parts stay. The queued draws, which may still read it,
+         * are recorded first, and the uploads that follow wait for them (RESOT_UploadHostToGPUBuffer's barrier). */
         ng_flush_draws();
-        s_ng.res_vertex_used=s_ng.res_index_used=0; vertex_at=0;
-        if(++s_ng.res_generation==0) s_ng.res_generation=1;
+        s_ng.res_generation++;
+        part=s_ng.res_generation%s_ng.res_parts;
+        s_ng.res_vertex_used=vertex_at=part*s_ng.res_vpart; s_ng.res_index_used=part*s_ng.res_ipart;
         s_direct_res_resets++;
     }
     s_ng.res_vertex_used=vertex_at;
@@ -4746,6 +5322,7 @@ static int ng_resident_store(NvDirectResident *r,const ResotGeometryKey *key,uin
     r->key=*key; r->generation=s_ng.res_generation;
 #if defined(__SWITCH__)
     ng_res_probe_hashes(r,key); /* reWW */
+    r->print=s_ng.res_print; r->since=s_ng_frame_id; /* reT2T: ng_resident_hit */
 #endif
     r->checked_frame=0; /* RE-SoT: new bytes: compared again before reuse */
     r->full_frame=s_ng_frame_id; /* RE-SoT: the copy was just taken: equal now */
@@ -5013,6 +5590,321 @@ static int ng_raw_resident_store(NgDraw *draw,NvDirectDraw *direct,NvDirectResid
     return stored;
 }
 #endif
+/* reT2T diag, RESOT_SHADOW_LOG=1: each distinct pass without a colour target (the shadow map's casters and clears) and each
+ * distinct draw that reads a depth texture (its receivers): state, and what the vertex program gives for four vertices. */
+static void ng_shadow_log(const char *what, uint32_t param)
+{
+    static int on = -1; static uint32_t seen[256], nseen;
+    uint32_t sig, i, k, st = 9;
+    if (on < 0) { const char *e = getenv("RESOT_SHADOW_LOG"); on = e && *e == '1'; }
+    if (!on || nseen >= 256) return;
+    if (*what == 'r') {
+        for (i = 0; i < 4; i++) if (s_gpu.texs[i].valid && s_gpu.texs[i].color >= 0x2A && s_gpu.texs[i].color <= 0x31 && s_gpu.rc.stage_program >> (5 * i) & 31) st = i;
+        if (st == 9) return;
+    }
+    sig = what[0] * 31u + param * 7u + s_gpu.zeta_offset + s_gpu.clip_w * 77u + s_gpu.clip_h * 1313u + s_gpu.format * 3u + s_gpu.rc.stage_program * 5u +
+          s_gpu.rc.control * 11u + s_gpu.shadow_func * 101u + s_gpu.alpha_test * 17u + s_gpu.color_mask * 13u + s_gpu.depth_func * 19u + s_gpu.blend_sfactor * 23u +
+          s_gpu.rc.color_icw[0] * 29u + (s_gpu.poly_fill ? 5u : 0u) + s_hw.cull_enable * 41u + s_hw.cull_face * 43u + s_gpu.prim * 47u + s_gpu.rc.final0;
+    for (i = 0; i < nseen; i++) if (seen[i] == sig) return;
+    seen[nseen++] = sig;
+    fprintf(stderr, "[SHADOW] f%u %s %X: colour %08X zeta %08X pitch %u/%u format %X clip %u,%u %ux%u clear z %08X rect %d %X %X | prim %u n %u z %u/%X/%u cull %u/%X front %X mask %08X "
+            "atest %u/%X/%u blend %u %X/%X poly %u %g %g | func %X ctl %08X prog %05X fin %08X %08X\n", s_hw.frame, what, param, s_gpu.color_offset, s_gpu.zeta_offset, s_gpu.pitch,
+            s_gpu.zeta_pitch, s_gpu.format, s_gpu.clip_x, s_gpu.clip_y, s_gpu.clip_w, s_gpu.clip_h, s_gpu.zstencil_clear, s_hw.clear_rect_set, s_hw.clear_rect_h, s_hw.clear_rect_v,
+            s_gpu.prim, s_gpu.idx_count, s_gpu.depth_test, s_gpu.depth_func, s_gpu.depth_mask, s_hw.cull_enable, s_hw.cull_face, s_hw.front_face, s_gpu.color_mask,
+            s_gpu.alpha_test, s_gpu.alpha_func, s_gpu.alpha_ref, s_gpu.blend_enable, s_gpu.blend_sfactor, s_gpu.blend_dfactor, s_gpu.poly_fill, s_gpu.poly_scale, s_gpu.poly_bias,
+            s_gpu.shadow_func, s_gpu.rc.control, s_gpu.rc.stage_program, s_gpu.rc.final0, s_gpu.rc.final1);
+    if (*what == 'c' && what[1] == 'l') return;
+    for (i = 0; i < 4; i++) if (s_gpu.texs[i].valid && s_gpu.rc.stage_program >> (5 * i) & 31)
+        fprintf(stderr, "[SHADOW]   t%u %08X fmt %02X %ux%u pitch %u wrap %u/%u filter %08X border %08X\n", i, s_gpu.texs[i].offset, s_gpu.texs[i].color, s_gpu.texs[i].width,
+                s_gpu.texs[i].height, s_gpu.texs[i].pitch, s_gpu.texs[i].addr_u, s_gpu.texs[i].addr_v, s_gpu.texs[i].filter, s_gpu.texs[i].border_color);
+    for (i = 0; i < (s_gpu.rc.control & 15u) && i < 8; i++)
+        fprintf(stderr, "[SHADOW]   s%u icw %08X %08X ocw %08X %08X c %08X %08X\n", i, s_gpu.rc.color_icw[i], s_gpu.rc.alpha_icw[i], s_gpu.rc.color_ocw[i], s_gpu.rc.alpha_ocw[i],
+                s_gpu.rc.factor0[i], s_gpu.rc.factor1[i]);
+    for (k = 0; k < 4 && s_gpu.idx_count; k++) {
+        float in[NV2A_VSH_INPUTS][4]; Nv2aVshOutput out; uint32_t v = s_gpu.idx[(uint64_t)k * (s_gpu.idx_count - 1) / 3];
+        for (i = 0; i < NV2A_VSH_INPUTS; i++) fetch_attr(&s_gpu.attr[i], v, in[i]);
+        if (!nv2a_vsh_run((const float (*)[4])in, &out)) break;
+        fprintf(stderr, "[SHADOW]   v%u pos %g %g %g %g d0 %g %g %g %g", v, out.pos[0], out.pos[1], out.pos[2], out.pos[3], out.d0[0], out.d0[1], out.d0[2], out.d0[3]);
+        for (i = 0; i < 4; i++) if (s_gpu.rc.stage_program >> (5 * i) & 31)
+            fprintf(stderr, " | t%u %g %g %g %g", i, out.tex[i][0], out.tex[i][1], out.tex[i][2], out.tex[i][3]);
+        fprintf(stderr, "\n");
+    }
+}
+#if defined(__SWITCH__)
+/* reT2T diag, live file: "!draws" writes the next frame's program draws to logs/draws.txt (where each lands, computed on the CPU from up
+ * to 96 of its vertices, the light colours that come out, textures, combiners, blending) and logs/draws.bin (its 192 constants
+ * and its program); "!skip A B" leaves the draws A..B of every frame out. Returns 1 when this one is left out. */
+volatile int g_ret2t_draws;              /* frames still to list; with an id (Minus + L) the files are draws-<id>-<n> */
+volatile unsigned g_ret2t_draws_id;
+static volatile LONG s_direct_flips_done;   /* defined again in nv2a_direct.inc */
+volatile uint32_t g_ret2t_skip[2];
+volatile int g_ret2t_geo;                /* "!geo ID": the same lists, and draws-<id>-<n>.geo with every index and vertex of each draw */
+/* Test aid, RESOT_BONE_CHECK=1: every draw of a mesh bent by bones (input 7 = bone numbers): are the bones its vertices use turns with a small
+ * offset, and does every vertex name a bone? A wrong one stretches a part of a figure over the whole picture (save 16_1685, the Prince's
+ * waistcloth for one picture as he turns from see-through to solid). Prints the bad ones with the frame's number. */
+static __attribute__((noinline, cold)) void ng_bone_check(uint32_t n)
+{
+    static uint32_t draws, bad, told;
+    const uint32_t *words; const uint8_t *inputs; uint32_t ninputs, pcount, i, k, base = 192, h = 2166136261u, wrong = 0;
+    const float (*c)[4] = (const float (*)[4])nv2a_vsh_constants();
+    uint8_t seen[192] = {0};
+    if (!n || !s_gpu.attr[7].size) return;
+    pcount = nv2a_vsh_pack_gpu(&words, &inputs, &ninputs);
+    for (i = 0; i < pcount; i++) if ((words[i * 4] & 0x2000000u) && (words[i * 4 + 1] >> 8 & 255u) < base) base = words[i * 4 + 1] >> 8 & 255u;
+    if (base >= 192u) return;
+    for (i = 0; i < pcount * 4; i++) h = (h ^ words[i]) * 16777619u;
+    draws++;
+    for (i = 0; i < n; i++) {
+        float b[4], w[4], p[4]; int m;
+        fetch_attr(&s_gpu.attr[7], s_gpu.idx[i], b); fetch_attr(&s_gpu.attr[1], s_gpu.idx[i], w); fetch_attr(&s_gpu.attr[0], s_gpu.idx[i], p);
+        m = !(fabsf(p[0]) < 100.f && fabsf(p[1]) < 100.f && fabsf(p[2]) < 100.f) || !(w[0] >= -0.01f && w[0] <= 1.01f);
+        for (k = 0; k < 3 && !m; k++) { if (!(b[k] >= 0.f && b[k] + (float)base < 190.f)) m = 1; else seen[(uint32_t)(b[k] + 0.5f) + base] = 1; }
+        if (m && !wrong++ && told < 60) { told++;
+            fprintf(stderr, "[BONES] frame %u prog %08X n %u: vertex %u (index %u) at %g %g %g weights %g %g bones %g %g %g\n", s_ng_frame_id, h, n, i, s_gpu.idx[i], p[0], p[1], p[2], w[0], w[1], b[0], b[1], b[2]); }
+    }
+    for (i = base; i + 2 < 192u; i++) if (seen[i]) for (k = 0; k < 3; k++) {
+        const float *r = c[i + k]; float l = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+        if (l > 0.05f && l < 20.f && fabsf(r[3]) < 100.f) continue;
+        wrong++;
+        if (told < 60) { told++; fprintf(stderr, "[BONES] frame %u prog %08X n %u tex %08X blend %u: bone %u row %u = %g %g %g %g\n", s_ng_frame_id, h, n, s_gpu.texs[0].offset, s_gpu.blend_enable, i - base, k, r[0], r[1], r[2], r[3]); }
+    }
+    if (wrong) bad++;
+    if (draws % 5000 == 0) fprintf(stderr, "[BONES] %u bent meshes checked up to frame %u, %u bad\n", draws, s_ng_frame_id, bad);
+}
+static int ng_diag_draw(uint32_t n)
+{
+    static FILE *f, *b, *g; static uint32_t frame, at;
+    const uint32_t *words; const uint8_t *inputs; uint32_t ninputs, pcount, i, k, a, got = 0, h = 2166136261u;
+    float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f}, c[8] = {0}, top[8];
+    { static int bones = -1; if (bones < 0) { const char *e = getenv("RESOT_BONE_CHECK"); bones = e && *e == '1'; } if (bones) ng_bone_check(n); }
+    if (frame != s_ng_frame_id) {
+        frame = s_ng_frame_id; at = 0;
+        if (f) { fclose(f); fclose(b); if (g) fclose(g); f = b = g = NULL; fprintf(stderr, "[LIVE] draws written\n"); }
+        if (g_ret2t_draws > 0) {
+            char name[80] = "sdmc:/switch/reWW/logs/draws"; size_t end = strlen(name);
+            if (g_ret2t_draws_id) end += (size_t)snprintf(name + end, sizeof name - end, "-%06u-%d", g_ret2t_draws_id, g_ret2t_draws);
+            g_ret2t_draws--;
+            strcpy(name + end, ".txt"); f = fopen(name, "w"); strcpy(name + end, ".bin"); b = fopen(name, "wb");
+            if (g_ret2t_geo && b) { strcpy(name + end, ".geo"); if ((g = fopen(name, "wb"))) setvbuf(g, NULL, _IOFBF, 1 << 20); if (!g_ret2t_draws) g_ret2t_geo = 0; }
+            if (!f || !b) { if (f) fclose(f); if (b) fclose(b); f = b = NULL; }
+            else { setvbuf(f, NULL, _IOFBF, 1 << 19); setvbuf(b, NULL, _IOFBF, 1 << 20); fprintf(stderr, "[LIVE] list of frame %u, flip %ld\n", frame, (long)s_direct_flips_done); }
+        }
+    }
+    at++;
+    if (g_ret2t_skip[1] && at >= g_ret2t_skip[0] && at <= g_ret2t_skip[1]) return 1;
+    if (!f) return 0;
+    pcount = nv2a_vsh_pack_gpu(&words, &inputs, &ninputs);
+    for (i = 0; i < pcount * 4; i++) h = (h ^ words[i]) * 16777619u;
+    for (i = 0; i < 8; i++) top[i] = -1e9f;
+    for (i = 0; i < n && pcount && got < 96; i += n > 96 ? n / 96 : 1) {
+        float in[NV2A_VSH_INPUTS][4]; Nv2aVshOutput o;
+        for (a = 0; a < NV2A_VSH_INPUTS; a++) fetch_attr(&s_gpu.attr[a], s_gpu.idx[i], in[a]);
+        if (!nv2a_vsh_run((const float (*)[4])in, &o)) break;
+        got++;
+        if (o.pos[3] > 0) for (k = 0; k < 3; k++) { if (o.pos[k] < lo[k]) lo[k] = o.pos[k]; if (o.pos[k] > hi[k]) hi[k] = o.pos[k]; }
+        for (k = 0; k < 4; k++) { c[k] += o.d0[k]; c[4 + k] += o.d1[k]; if (o.d0[k] > top[k]) top[k] = o.d0[k]; if (o.d1[k] > top[4 + k]) top[4 + k] = o.d1[k]; }
+    }
+    for (k = 0; k < 8 && got; k++) c[k] /= got;
+    fprintf(f, "%u prim %u n %u at %.0f %.0f .. %.0f %.0f z %.4g %.4g | prog %08X/%u | d0 %.3f %.3f %.3f %.3f top %.3f %.3f %.3f %.3f | d1 %.3f %.3f %.3f top %.3f %.3f %.3f | to %06X %ux%u z %06X"
+            " | stages %05X ctl %X fin %08X %08X | %08X %08X %08X %08X ; %08X %08X %08X %08X | c0 %08X %08X c1 %08X %08X | blend %u %X/%X ztest %u %X w %u mask %X atest %u %X %u st %u",
+            at, s_gpu.prim, n, lo[0], lo[1], hi[0], hi[1], lo[2], hi[2], h, pcount, c[0], c[1], c[2], c[3], top[0], top[1], top[2], top[3], c[4], c[5], c[6], top[4], top[5], top[6],
+            s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h, s_gpu.zeta_offset, s_gpu.rc.stage_program, s_gpu.rc.control, s_gpu.rc.final0, s_gpu.rc.final1,
+            s_gpu.rc.color_icw[0], s_gpu.rc.alpha_icw[0], s_gpu.rc.color_ocw[0], s_gpu.rc.alpha_ocw[0], s_gpu.rc.color_icw[1], s_gpu.rc.alpha_icw[1], s_gpu.rc.color_ocw[1], s_gpu.rc.alpha_ocw[1],
+            s_gpu.rc.factor0[0], s_gpu.rc.factor0[1], s_gpu.rc.factor1[0], s_gpu.rc.factor1[1], s_gpu.blend_enable, s_gpu.blend_sfactor, s_gpu.blend_dfactor,
+            s_gpu.depth_test, s_gpu.depth_func, s_gpu.depth_mask, s_gpu.color_mask, s_gpu.alpha_test, s_gpu.alpha_func, s_gpu.alpha_ref, s_gpu.st_test);
+    for (i = 0; i < 4; i++) if (s_gpu.texs[i].valid && (s_gpu.rc.stage_program >> (5 * i) & 31))
+        fprintf(f, " | t%u %08X %02X %ux%u", i, s_gpu.texs[i].offset, s_gpu.texs[i].color, s_gpu.texs[i].width, s_gpu.texs[i].height);
+    fprintf(f, " | in");
+    for (a = 0; a < ninputs; a++) { const VertexAttr *v = &s_gpu.attr[inputs[a]]; float x[4]; fetch_attr(v, s_gpu.idx[0], x); fprintf(f, " v%u s%u t%u (%.3g %.3g %.3g %.3g)", inputs[a], v->size, v->stride, x[0], x[1], x[2], x[3]); }
+    fputc('\n', f);
+    { uint32_t head[4] = {0x57415244u, at, pcount, h}; fwrite(head, 4, 4, b); fwrite(nv2a_vsh_constants(), 16, NV2A_VSH_CONSTANTS, b); fwrite(words, 16, pcount, b); }
+    if (g && n) {   /* 'MESH', draw, primitive, indices, lowest index, vertices, inputs; the indices (16 bits, padded to 4 bytes); 4 floats for each input of each vertex */
+        uint32_t lo = ~0u, hi_ = 0, head[7];
+        for (i = 0; i < n; i++) { if (s_gpu.idx[i] < lo) lo = s_gpu.idx[i]; if (s_gpu.idx[i] > hi_) hi_ = s_gpu.idx[i]; }
+        head[0] = 0x4853454Du; head[1] = at; head[2] = s_gpu.prim; head[3] = n; head[4] = lo; head[5] = hi_ - lo + 1; head[6] = ninputs;
+        fwrite(head, 4, 7, g); fwrite(s_gpu.idx, 2, n, g); if (n & 1) fwrite(&lo, 2, 1, g);
+        for (i = lo; i <= hi_; i++) for (a = 0; a < ninputs; a++) { float x[4]; fetch_attr(&s_gpu.attr[inputs[a]], i, x); fwrite(x, 4, 4, g); }
+    }
+    return 0;
+}
+#endif
+#if defined(__SWITCH__) && defined(__ARM_FEATURE_CRC32)
+static void ng_resident_print_check(const uint8_t *inputs, uint32_t ninputs, uint32_t stride, const NvDirectDraw *direct, const NvDirectResident *res)
+{
+    static int on = -1;
+    static uint32_t checked, bad;
+    ResotGeometryKey key;
+    if (on < 0) { const char *e = getenv("RESOT_KEY_CHECK"); on = e && *e == '1'; }
+    if (!on) return;
+    if ((!ng_resident_key(inputs, ninputs, stride, direct->lo, direct->hi, &key) || memcmp(&key, &res->key, sizeof key) ||
+         ng_res_full_hash((const uint8_t *)xbox_GetMemoryOffset(), &key, NULL) != res->full_hash) && bad++ < 16)
+        fprintf(stderr, "[PRINT] a mesh found by its print is another or has changed: prim %u, %u indices, %u bytes, stored %u frames ago\n",
+                s_gpu.prim, s_gpu.idx_count, res->bytes, s_ng_frame_id - res->since);
+    if (++checked % 50000 == 0) fprintf(stderr, "[PRINT] %u meshes checked in full, %u wrong\n", checked, bad);
+}
+#endif
+/* reT2T: what the draw before this one was given. Most neighbours in a frame differ only in their mesh, their vertex constants, a picture
+ * or a material colour; pipeline key, view, fragment constants and program choice are then copied instead of being worked out again (about
+ * 1,300 instructions). "The same" is every register those depend on (as ng_join_state), compared byte for byte; remembered pictures hold
+ * for the same frame and epochs as ng_texture_body's memo, and never when they come from a render target or a depth image. Quads are left
+ * out: hw_retail_halo treats some of them by texture and size. RESOT_SAME_STATE=0: off; RESOT_SAME_CHECK=1: works both out and compares. */
+#define NG_SAME_BYTES 640
+static struct {
+    uint32_t ok, len, frame, tex_epoch, rt_epoch, stage_ok, colour[19];
+    int simple;
+    NgTranslatedFragment *spec;
+    uint8_t state[NG_SAME_BYTES];
+    Texture texs[4];
+    NgDraw last;                /* its state: everything up to 'offset', and pixel_scale */
+    HwPsConst pc;               /* its fragment constants, */
+    uint32_t pc_serial, pc_slot; /* and where the queue numbered pc_serial has them (0: nowhere) */
+} s_same;
+static uint64_t s_same_stat[4];  /* draws, same state, of these with a changed picture, with changed colours */
+static uint32_t ng_same_bytes(uint8_t *to, const NgSurface *s, const SDL_GPUTexture *depth)
+{
+    uint8_t *p = to;
+#define SPAN(from, end) do { size_t n_ = (size_t)((const uint8_t *)(end) - (const uint8_t *)(from)); memcpy(p, (from), n_); p += n_; } while (0)
+    float widen = s_hw.widen;
+    uint32_t w[16] = {s_hw.front_face, s_hw.cull_enable, s_hw.cull_face, (uint32_t)s_hw.nocull, (uint32_t)s_hw.batch_full_width,
+                      (uint32_t)s_hw.batch_projected_screen, (uint32_t)s_hw.batch_hud, (uint32_t)s_hw.batch_projected_2d, (uint32_t)s_hw.batch_debug,
+                      (uint32_t)s_hw.native_wide, 0, s->w, s->h, (uint32_t)s->sc, (uint32_t)s->zonly, 0};
+    memcpy(&w[10], &widen, 4);
+#if defined(__SWITCH__)
+    { extern volatile int g_resot_ab_specialize_off; w[15] = (uint32_t)g_resot_ab_specialize_off; }
+#endif
+    memcpy(p, w, sizeof w); p += sizeof w;
+    { const void *q[3] = {s, s->color, depth}; memcpy(p, q, sizeof q); p += sizeof q; }
+    SPAN(&s_gpu.color_offset, &s_gpu.drawn_offset);          /* target, format, shadow compare, stencil */
+    SPAN(&s_gpu.clip_x, &s_gpu.clear_color);
+    SPAN(&s_gpu.blend_enable, &s_gpu.zpass_count);           /* blend, colour mask, pixel counting */
+    SPAN(&s_gpu.rc.color_icw[0], &s_gpu.rc.factor0[0]);
+    SPAN(&s_gpu.rc.final0, &s_gpu.rc.final_c0);
+    SPAN(&s_gpu.rc.control, &s_gpu.fog_enable);              /* stages, their modes, clip planes, alpha test */
+    SPAN(&s_gpu.depth_test, &s_gpu + 1);                     /* depth, polygon offset */
+#undef SPAN
+    return (uint32_t)(p - to);
+}
+static void ng_same_colours(uint32_t c[19])
+{
+    memcpy(c, s_gpu.rc.factor0, 32); memcpy(c + 8, s_gpu.rc.factor1, 32);
+    c[16] = s_gpu.rc.final_c0; c[17] = s_gpu.rc.final_c1; c[18] = s_gpu.fog_color;
+}
+static int ng_same_stage_ok(uint32_t i)
+{
+    const Texture *t = &s_gpu.texs[i];
+    if (!t->valid || (s_gpu.rc_seen ? !(s_gpu.rc.stage_program >> (5*i) & 31u) : i)) return 1; /* no picture is looked up */
+    return !(t->color >= 0x2A && t->color <= 0x31) && !ng_surface_may_hold(t->offset);
+}
+static int ng_same_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RESOT_SAME_STATE"); on = !(e && *e == '0'); }
+    return on;
+}
+/* 1: s_same.last now holds this draw's state (s_same.simple and .spec too, unless *keys: those must be asked for again). */
+static int ng_same_draw(NgSurface *s, SDL_GPUTexture *depth, uint8_t now[NG_SAME_BYTES], uint32_t *len, int *keys)
+{
+    uint32_t colour[19], n;
+    *keys = 0;
+    *len = n = ng_same_bytes(now, s, depth);
+    s_same_stat[0]++;
+    if (!s_same.ok || s_same.len != n || s_gpu.prim == NV_PRIM_QUADS || s_same.frame != s_hw.frame ||
+        s_same.tex_epoch != s_ng_tex_epoch || s_same.rt_epoch != s_ng_rt_mark_epoch || memcmp(now, s_same.state, n)) return 0;
+    s_same_stat[1]++;
+    ++s_ng_feedback_draw;
+    if (s_same.stage_ok != 15 || memcmp(s_same.texs, s_gpu.texs, sizeof s_same.texs)) {
+        HwPsConst *pc = &s_same.pc;
+        s_same_stat[2]++;
+        s_same.ok = 0;                       /* until it is whole again (a picture may flush the queue on the way) */
+        for (uint32_t i = 0; i < 4; i++) {
+            uint32_t was[6], is[6];
+            float part[2][5][4];             /* all of pc that a stage has, besides the flags */
+            const Texture *t = &s_gpu.texs[i];
+            if ((s_same.stage_ok >> i & 1) && !memcmp(&s_same.texs[i], t, sizeof *t)) continue;
+#define FLAGS(v) do { v[0] = pc->tscale[i][2] > 0.5f; v[1] = pc->tscale[i][3] > 0.5f; memcpy(&v[2], &pc->border_info[i][2], 8); \
+            v[4] = pc->misc[1] & 0x111u << i; v[5] = pc->misc[2] & 1u << i; } while (0)
+            FLAGS(was);
+#define PART(v) do { memcpy(v[0], pc->tscale[i], 16); memcpy(v[1], pc->border[i], 16); memcpy(v[2], pc->border_info[i], 16); memcpy(v[3], pc->subr[2*i], 32); } while (0)
+            PART(part[0]);
+            memset(pc->tscale[i], 0, sizeof pc->tscale[i]); memset(pc->border[i], 0, sizeof pc->border[i]);
+            memset(pc->border_info[i], 0, sizeof pc->border_info[i]); memset(pc->subr[2*i], 0, 2 * sizeof pc->subr[0]);
+            pc->misc[1] &= ~(0x111u << i); pc->misc[2] &= ~(1u << i);
+            ng_constants_stage(s, pc, s_same.last.textures, i);
+            FLAGS(is);
+            PART(part[1]);
+            if (memcmp(was, is, sizeof was) || memcmp(part[0], part[1], sizeof part[0])) s_same.pc_serial = 0;
+#undef PART
+#undef FLAGS
+            if (memcmp(was, is, sizeof was) || (!i && s_same.texs[0].cube != t->cube)) *keys = 1;
+            s_same.texs[i] = *t;
+            s_same.stage_ok = (s_same.stage_ok & ~(1u << i)) | (uint32_t)ng_same_stage_ok(i) << i;
+        }
+        s_same.tex_epoch = s_ng_tex_epoch; s_same.rt_epoch = s_ng_rt_mark_epoch;
+        s_same.ok = 1;
+    }
+    ng_same_colours(colour);
+    if (memcmp(colour, s_same.colour, sizeof colour)) {
+        HwPsConst *pc = &s_same.pc;
+        s_same.pc_serial = 0;
+        uint32_t stages = s_gpu.rc_seen ? s_gpu.rc.control & 255u : 0;
+        s_same_stat[3]++;
+        if (stages > 8) stages = 8;
+        for (uint32_t i = 0; i < stages; i++) { hw_color4(colour[i], pc->fac0[i]); hw_color4(colour[8 + i], pc->fac1[i]); }
+        hw_color4(colour[16], pc->finc0); hw_color4(colour[17], pc->finc1); hw_color4(colour[18], pc->fogc);
+        { float r = pc->fogc[2]; pc->fogc[2] = pc->fogc[0]; pc->fogc[0] = r; }
+        memcpy(s_same.colour, colour, sizeof colour);
+    }
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+    ng_dirty_add(s);
+#endif
+    return 1;
+}
+/* After ng_constants and ng_draw_state: this draw is what the next one is compared with. */
+static void ng_same_keep(const NgDraw *draw, const uint8_t *now, uint32_t len)
+{
+    s_same.ok = s_gpu.prim != NV_PRIM_QUADS;
+    if (!s_same.ok) return;
+    if (s_same.pc_serial != s_ng_queue_serial || memcmp(&s_same.pc, draw->pc, sizeof s_same.pc)) { s_same.pc = *draw->pc; s_same.pc_serial = 0; }
+    memcpy(s_same.state, now, len); s_same.len = len;
+    memcpy(&s_same.last, draw, offsetof(NgDraw, offset)); s_same.last.pixel_scale = draw->pixel_scale;
+    memcpy(s_same.texs, s_gpu.texs, sizeof s_same.texs);
+    ng_same_colours(s_same.colour);
+    s_same.stage_ok = 0;
+    for (uint32_t i = 0; i < 4; i++) s_same.stage_ok |= (uint32_t)ng_same_stage_ok(i) << i;
+    s_same.frame = s_hw.frame; s_same.tex_epoch = s_ng_tex_epoch; s_same.rt_epoch = s_ng_rt_mark_epoch;
+}
+/* RESOT_SAME_CHECK=1: the long way as well. */
+static void ng_same_check(NgSurface *s, SDL_GPUTexture *depth, const NgDraw *draw)
+{
+    static int on = -1;
+    static uint32_t checked, bad;
+    static NgDraw ref;
+    static HwPsConst pc;
+    if (on < 0) { const char *e = getenv("RESOT_SAME_CHECK"); on = e && *e == '1'; }
+    if (!on) return;
+    memset(&ref, 0, sizeof ref); memset(&pc, 0, sizeof pc);
+    ref.pc = &pc;
+    ng_constants(s, &ref.vc, &pc, ref.textures);
+    ng_draw_state(s, depth, &ref);
+    if (memcmp(&pc, draw->pc, sizeof pc) || (s_same.pc_serial == s_ng_queue_serial && memcmp(&pc, &s_ng.fpool[s_same.pc_slot], sizeof pc))) {
+        const uint32_t *a = (const uint32_t *)&pc, *b = (const uint32_t *)draw->pc;
+        uint32_t k = 0;
+        while (k < sizeof pc / 4 && a[k] == b[k]) k++;
+        if (bad++ < 24) fprintf(stderr, "[SAME] fragment constants differ at word %u (200: only the queue's copy): prim %u, %u indices, texture %08X\n", k, s_gpu.prim, s_gpu.idx_count, s_gpu.texs[0].offset);
+    } else
+    if (memcmp(&ref, draw, offsetof(NgDraw, offset)) || ref.pixel_scale != draw->pixel_scale) {
+        const uint8_t *a = (const uint8_t *)&ref, *b = (const uint8_t *)draw;
+        uint32_t k = 0;
+        while (k < offsetof(NgDraw, offset) && a[k] == b[k]) k++;
+        if (bad++ < 24)
+            fprintf(stderr, "[SAME] differs at byte %u (key 0, textures %u, vc %u, view %u): %08X here, %08X the long way; prim %u, %u indices, texture %08X\n", k,
+                    (uint32_t)offsetof(NgDraw, textures), (uint32_t)offsetof(NgDraw, vc), (uint32_t)offsetof(NgDraw, vp),
+                    k < offsetof(NgDraw, offset) ? *(const uint32_t *)(b + (k & ~3u)) : 0, k < offsetof(NgDraw, offset) ? *(const uint32_t *)(a + (k & ~3u)) : 0,
+                    s_gpu.prim, s_gpu.idx_count, s_gpu.texs[0].offset);
+    }
+    if (++checked % 20000 == 0) fprintf(stderr, "[SAME] %u draws worked out both ways, %u differ\n", checked, bad);
+}
+
 static int ng_draw_program_batch(void)
 {
     static uint32_t stamp[65536], batch_id;
@@ -5032,7 +5924,7 @@ static int ng_draw_program_batch(void)
 #if defined(__SWITCH__)
     NgRawLayout raw_layout; /* reWW: ng_raw_resident_store */
 #endif
-    int raw_res=0;
+    int raw_res=0, quick_found=0, quick=0;
     NvDirectResident *res=NULL; /* reWW: the way this draw hits or is stored in */
     int simple;
     uint8_t *vout;
@@ -5044,8 +5936,17 @@ static int ng_draw_program_batch(void)
     case NV_PRIM_POLYGON: case NV_PRIM_QUADS: case NV_PRIM_QUAD_STRIP:
         break;
     default:
+        {   /* reT2T: does the game use them at all? */
+            static unsigned told;
+            s_ng_seen[2]++;
+            if (told++ < 8) fprintf(stderr, "[HW native] points or lines, not drawn: prim %u, %u vertices, target %08X, texture %08X %ux%u, blend %u %X/%X\n", s_gpu.prim, n,
+                    s_gpu.color_offset, s_gpu.texs[0].offset, s_gpu.texs[0].width, s_gpu.texs[0].height, s_gpu.blend_enable, s_gpu.blend_sfactor, s_gpu.blend_dfactor);
+        }
         return 1;                           /* points and lines: not drawn on either path */
     }
+#if defined(__SWITCH__)
+    if (ng_diag_draw(n)) return 1; /* reT2T diag */
+#endif
     NG_SECT_BEGIN(NG_SECT_PREP); /* reWW diag: up to the surface (early returns uncounted) */
     pcount = nv2a_vsh_pack_gpu(&words, &inputs, &ninputs);
     if (!pcount) return 0;
@@ -5074,7 +5975,7 @@ static int ng_draw_program_batch(void)
     /* RE-SoT: 3D world geometry (depth tested and written) is never one of
      * the flat, pre-transformed batches this looks for (HUD, overlays, full-
      * screen effects); it was 2 ms a frame at ~930 such draws (console run 20). */
-    if (s_hw.widen > 1.0f && s_gpu.clip_w == 640 && s_gpu.clip_h >= 448 &&
+    if (s_hw.widen > 1.0f && !s_hw.native_wide && s_gpu.clip_w == 640 && s_gpu.clip_h >= 448 &&
         !(s_gpu.depth_test && s_gpu.depth_mask)) {
         NG_SECT_BEGIN(NG_SECT_CLASSIFY);
         float in[NV2A_VSH_INPUTS][4], lo = 1e9f, hi = -1e9f, top = 1e9f, bottom = -1e9f;
@@ -5161,13 +6062,14 @@ static int ng_draw_program_batch(void)
     }
     NG_SECT_END(NG_SECT_SURF);
     }
-    if (!s) { LeaveCriticalSection(&s_hw.lock); return 1; }
+    if (!s) { ng_shadow_log("caster", 0); LeaveCriticalSection(&s_hw.lock); return 1; }
+    ng_shadow_log(s->zonly ? "caster" : "receiver", 0);
     if (ng_fx_skip(s)) { LeaveCriticalSection(&s_hw.lock); return 1; } /* reWW diag */
     ng_glow_snap(s); /* reWW diag */
     { /* reWW diag: RESOT_GLOWPOS=N logs N draws into 8078D000 with a small clip (glow levels) */
         static int gp = -2, gpn;
         if (gp == -2) { const char *e = getenv("RESOT_GLOWPOS"); gp = e ? atoi(e) : 0; }
-        if (gp > 0 && gpn < gp && (s->offset & 0x0FFFFFFFu) == 0x0078D000u && s_gpu.clip_w < 640) {
+        if (gp > 0 && gpn < gp && (s->offset & 0x0FFFFFFFu) == REWW_GLOW_BASE && s_gpu.clip_w < 640) {
             float in[NV2A_VSH_INPUTS][4]; Nv2aVshOutput o; uint32_t k, m = n < 4 ? n : 4;
             char buf[600]; int L;
             gpn++;
@@ -5189,25 +6091,47 @@ static int ng_draw_program_batch(void)
      * (~1.1 KB a draw, 83 MB per 5 s in the hall, MEMSTAT run 184). A flush on
      * the way (ng_queue_reserve) empties the queue but never reads past its
      * count, so the slot keeps what was written; it moves to the new end below. */
-    draw = &s_ng.queued[s_ng.queued_count];
-    memset(draw, 0, sizeof *draw);
     (void)local;
-    {
+    uint8_t same_now[NG_SAME_BYTES]; uint32_t same_len = 0; /* reT2T: ng_same_draw */
+    int same_keys = 0, same = ng_same_on() && ng_same_draw(s, depth, same_now, &same_len, &same_keys);
+    draw = &s_ng.queued[s_ng.queued_count];
+    if (same) {
+        memcpy(draw, &s_same.last, offsetof(NgDraw, offset));
+        memset((uint8_t *)draw + offsetof(NgDraw, offset), 0, sizeof *draw - offsetof(NgDraw, offset));
+        draw->pixel_scale = s_same.last.pixel_scale;
+        draw->pc = &s_same.pc;
+        ng_same_check(s, depth, draw);
+    } else {
+        memset(draw, 0, sizeof *draw);
         NG_SECT_BEGIN(NG_SECT_CONST);
-        ng_constants(s,&draw->vc,&draw->pc,draw->textures);
+        draw->pc = ng_pc_begin();
+        ng_constants(s,&draw->vc,draw->pc,draw->textures);
         NG_SECT_END(NG_SECT_CONST);
     }
     ng_boot_stage(4,"first guest textures/constants ready"); /* RE-SoT */
+    ahead_run(6);
     NG_SECT_BEGIN(NG_SECT_GEOM);
     if(direct && direct->res_misses>NV_DIRECT_MAX_CHANGES*(direct->more ? 4u : 1u)) {
         /* RE-SoT: this list's vertices move: the ring handles those. Retrying one
          * draw in 64 was tried (retail, 2026-11-02): the ring's share stayed the
          * same and resident uploads rose fivefold: these vertices change each frame.
          * reWW: counted over all of the list's ways (stores since the last hit). */
-    } else if(direct && ng_resident_key(inputs,ninputs,stride,direct->lo,direct->hi,&resident_key)) {
+    } else
+#if defined(__SWITCH__) && defined(__ARM_FEATURE_CRC32)
+    if(direct && ng_resident_quick() && (quick=ng_resident_hit(direct,s_ng.res_print=ng_resident_print(inputs,ninputs,stride,direct->lo,direct->hi),&res,&quick_found))>0) {
+        reused=1; resident=1; /* reT2T: as the hit below */
+        res->used_frame=s_ng_frame_id;
+        s_direct_res_hits++;
+        s_direct_res_avoided+=(uint64_t)res->vertices*stride+res->indices*2;
+        if(res->changes) res->changes=0;
+        if(direct->res_misses) direct->res_misses=0; /* the title reads this line at every draw: written only when it must be */
+        ng_resident_print_check(inputs,ninputs,stride,direct,res);
+    } else
+#endif
+    if(direct && ng_resident_key(inputs,ninputs,stride,direct->lo,direct->hi,&resident_key)) {
         int found, valid;
         res=ng_resident_way(direct,&resident_key,&found,&valid);
-        if(found && ng_resident_valid(res,&resident_key)) {
+        if(found && !quick_found && ng_resident_valid(res,&resident_key)) { /* reT2T: quick_found: its bytes were just found changed, or it is stored anew (quick < 0) */
             reused=1; resident=1;
             res->used_frame=s_ng_frame_id; /* RE-SoT: eviction age */
             s_direct_res_hits++;
@@ -5225,7 +6149,8 @@ static int ng_draw_program_batch(void)
             if(!ng_resident_reserve(vreserve,n*6)) { raw_res=0; res=NULL; }
             else {
                 resident=2;
-                if(valid) {
+                if(quick<0) { /* reT2T: the same mesh, moved: neither new nor changed */ }
+                else if(valid) {
                     /* reWW diag: [3] the same source with other bytes, [0] another source */
                     uint32_t why=found ? 3 : 0, src=0;
                     for(uint32_t k=0;k<resident_key.spans;k++) src+=resident_key.span[k].bytes;
@@ -5234,7 +6159,7 @@ static int ng_draw_program_batch(void)
                     s_direct_res_why[8]+=res->used_frame==s_ng_frame_id;
                 }
                 else s_direct_res_new++;
-                direct->res_misses++;
+                if(quick>=0) direct->res_misses++;
             }
         }
     }
@@ -5263,11 +6188,15 @@ static int ng_draw_program_batch(void)
     NG_SECT_END(NG_SECT_GEOM);
     {
         NG_SECT_BEGIN(NG_SECT_STATE);
-        ng_draw_state(s,depth,draw);
+        if (!same) {
+            ng_draw_state(s,depth,draw);
+            if (same_len) ng_same_keep(draw, same_now, same_len);
+        }
         NG_SECT_END(NG_SECT_STATE);
     }
     draw->key.vertex_stride = stride;
-    if (s_ftrace == 2 && n <= 24) {
+    ahead_run(6);
+    if (s_ftrace == 2 && !s_ftrace_small && n <= 24) {
         /* RE-SoT: generic frame traces retain stale CPU vertices when the
          * GPU runs the program. Trace a few true outputs for light/visibility
          * quads; diagnostic only, never replace the submitted GPU vertices. */
@@ -5286,7 +6215,8 @@ static int ng_draw_program_batch(void)
         }
     }
     NG_SECT_BEGIN(NG_SECT_KEYS); /* reWW diag */
-    simple = ng_simple_combiner();
+    const int same_program = same && !same_keys; /* reT2T */
+    simple = same_program ? s_same.simple : ng_simple_combiner();
     draw->key.translated_vs=ng_translated_vs(words,pcount); /* RE-SoT: both targets. */
     s_ng.translated_vsh_draws+=draw->key.translated_vs!=NULL;
 #if RESOT_RUNTIME_RETAIL
@@ -5311,7 +6241,9 @@ static int ng_draw_program_batch(void)
     }
 #endif
     draw->key.shader = simple ? (simple == 2 ? 7 : 5) : 4; /* RE-SoT: exact opaque fragment specialization. */
-    draw->key.specialized_ps=draw->key.shader==4 ? ng_specialized_ps(&draw->pc) : ng_short_simple_ps(&draw->pc); /* RE-SoT; reWW */
+    draw->key.specialized_ps=same_program ? s_same.spec :
+        draw->key.shader==4 ? ng_specialized_ps(draw->pc) : ng_short_simple_ps(draw->pc); /* RE-SoT; reWW */
+    s_same.simple = simple; s_same.spec = draw->key.specialized_ps; /* reT2T: only read while s_same.ok */
     s_ng.spec_ps_draws+=draw->key.specialized_ps!=0; /* RE-SoT */
     ng_fs_diag(draw,s_gpu.idx_count,"GPU-program"); /* RE-SoT: big hall diagnostic */
     NG_SECT_END(NG_SECT_KEYS);
@@ -5339,7 +6271,7 @@ static int ng_draw_program_batch(void)
     } else if(reused) {
         nv=geometry->vertices; ni=geometry->indices;
         draw->offset=geometry->vertex_offset; draw->first_index=geometry->index_offset/2;
-        draw->reused_geometry=1;
+        draw->reused_geometry=1; draw->reused_bytes=nv*stride;
     } else {
 #if defined(__SWITCH__)
     /* only draws the geometry cache cannot hold (no entry: inline vertices,
@@ -5452,24 +6384,41 @@ static int ng_draw_program_batch(void)
          * of its samples, console run 33). vs_uber runs the same program and
          * reads the same ones. A later draw sharing the snapshot that reads
          * further gets the rest copied then (same constants generation). */
+        const NgTranslatedVertex *dense = draw->key.translated_vs && draw->key.translated_vs->dense && !draw->key.small_vsh ? draw->key.translated_vs : NULL; /* reT2T */
         uint32_t cneed = draw->key.small_vsh ? 0 : nv2a_vsh_gpu_const_count() * 16u;
         if (!cneed || cneed > sizeof s_ng.cpool[0]) cneed = sizeof s_ng.cpool[0];
-        if (!s_ng.ccount || s_ng.c_gen != cgen) {
-            memcpy(s_ng.cpool[s_ng.ccount++], nv2a_vsh_constants(), cneed);
+        if (dense) {
+            if (!s_ng.ccount || s_ng.c_gen != cgen || s_ng.c_dense != dense) {
+                const float *c = nv2a_vsh_constants();
+                float *to = (float *)s_ng.cpool + 4 * (size_t)s_ng.ccount;
+                for (uint32_t k = 0; k < dense->dense; k++) memcpy(to + 4 * k, c + 4 * dense->map[k], 16);
+                s_ng.c_at = s_ng.ccount; s_ng.ccount += dense->dense;
+                s_ng.c_gen = cgen; s_ng.c_dense = dense;
+            }
+        } else if (!s_ng.ccount || s_ng.c_gen != cgen || s_ng.c_dense) {
+            memcpy((float *)s_ng.cpool + 4 * (size_t)s_ng.ccount, nv2a_vsh_constants(), cneed);
+            s_ng.c_at = s_ng.ccount; s_ng.ccount += NV2A_VSH_CONSTANTS;
             s_ng.cpool_len = cneed;
-            s_ng.c_gen = cgen;
+            s_ng.c_gen = cgen; s_ng.c_dense = NULL;
         } else if (cneed > s_ng.cpool_len) {
-            memcpy((uint8_t *)s_ng.cpool[s_ng.ccount - 1] + s_ng.cpool_len,
+            memcpy((uint8_t *)s_ng.cpool + 16 * (size_t)s_ng.c_at + s_ng.cpool_len,
                    (const uint8_t *)nv2a_vsh_constants() + s_ng.cpool_len, cneed - s_ng.cpool_len);
             s_ng.cpool_len = cneed;
         }
-        if (!s_ng.pcount || s_ng.p_gen != pgen || s_ng.p_small != draw->key.small_vsh) { /* RE-SoT */
+        if (draw->key.translated_vs) {} /* reT2T: NG_PSLOT_OWN */
+        else if (!s_ng.pcount || s_ng.p_gen != pgen || s_ng.p_small != draw->key.small_vsh) { /* RE-SoT */
             memcpy(s_ng.ppool[s_ng.pcount++], words, (size_t)pcount * 16);
             s_ng.p_gen = pgen;
             s_ng.p_small = draw->key.small_vsh; /* RE-SoT: distinguish the remapped snapshot. */
         }
-        draw->cslot = s_ng.ccount - 1; draw->pslot = s_ng.pcount - 1; draw->pcount = pcount;
+        if (s_same.ok && s_same.pc_serial == s_ng_queue_serial) draw->fslot = s_same.pc_slot;
+        else {
+            draw->fslot = ng_pc_keep(draw->pc);
+            if (s_same.ok) { s_same.pc_serial = s_ng_queue_serial; s_same.pc_slot = draw->fslot; } /* s_same.pc: these very bytes */
+        }
+        draw->cslot = s_ng.c_at; draw->pslot = draw->key.translated_vs ? NG_PSLOT_OWN : s_ng.pcount - 1; draw->pcount = pcount;
         draw->cbytes = draw->key.small_vsh ? 0 : nv2a_vsh_gpu_const_count() * 16u; /* RE-SoT */
+        draw->cdense = dense ? dense->dense : 0; /* reT2T */
         draw->count=nv; draw->index_count=ni; /* RE-SoT: cache hits retain their absolute ranges. */
         if (draw != &s_ng.queued[s_ng.queued_count]) s_ng.queued[s_ng.queued_count] = *draw; /* flushed meanwhile */
         s_ng.queued_count++;
@@ -5526,6 +6475,7 @@ static void ng_blit(SDL_GPUTexture *target_image, SDL_GPUTextureFormat format,
 }
 static void ng_clear(uint32_t param)
 {
+    if (!s_gpu.color_offset) ng_shadow_log("clear", param);
     ng_flush_draws(); /* RE-SoT: the clear follows all preceding guest draws. */
     NgSurface *s = ng_surface();
     uint32_t x0 = s_gpu.clip_x, y0 = s_gpu.clip_y;
@@ -5559,6 +6509,9 @@ static void ng_clear(uint32_t param)
             if (!pass) ng_fail("clear depth");
             SDL_EndGPURenderPass(pass);
             s_ng.stat_passes++;
+        } else if (s->zonly && param == 1 && (ng_depth_entry(s->depth)->clear_mask&1) &&
+                   ng_depth_entry(s->depth)->clear_depth == ds.clear_depth) {
+            /* reT2T: a part of a shadow map whose whole clear to the same depth still waits */
         } else {
             /* RE-SoT: load-op CLEAR ignores scissor. Draw a depth-only
              * fullscreen triangle through the requested rectangle instead.
@@ -5781,6 +6734,15 @@ static void ng_compose(void)
 static void ng_present(int sync)
 {
     s_ng_frame_id++; /* RE-SoT: ng_resident_valid's frame */
+    {   /* reT2T diag */
+        static int on = -1; static uint32_t frames;
+        if (on < 0) { const char *e = getenv("RESOT_SEEN_LOG"); on = e && *e == '1'; }
+        if (++frames >= 300) {
+            if (on && (s_ng_seen[0] | s_ng_seen[1] | s_ng_seen[2] | s_ng_seen[3]))
+                fprintf(stderr, "[SEEN] f%u, draws in 300 frames: lamps %u, stencil %u, points or lines %u, shadow maps read %u\n", s_hw.frame, s_ng_seen[0], s_ng_seen[1], s_ng_seen[2], s_ng_seen[3]);
+            memset(s_ng_seen, 0, sizeof s_ng_seen); frames = 0;
+        }
+    }
     extern int xbox_FramebufferVSync(void);
     SDL_GPUTexture *swap = NULL;
     SDL_GPUViewport vp;
@@ -5872,7 +6834,7 @@ static void ng_present(int sync)
         uint32_t i; const NgSurface *b = NULL;
         for (i = 0; i < HW_MAX_SURFACES; i++) {   /* the most recently drawn, then the tallest */
             const NgSurface *c = &s_ng.surfaces[i];
-            if (c->color && (c->offset & 0x0FFFFFFFu) == 0x0078D000u &&
+            if (c->color && (c->offset & 0x0FFFFFFFu) == REWW_GLOW_BASE &&
                 (!b || c->frame > b->frame || (c->frame == b->frame && c->h > b->h))) b = c;
         }
         g_resot_aux_dump_tex = b ? b->color : NULL;
@@ -6067,14 +7029,14 @@ static void ng_flip(void)
                  * where the executor's time went in that frame, the longest
                  * GPU fence wait and its site, and the title's longest wait.
                  * Executor sections small and no long waits: the time was the
-                 * title's own. At most 300 lines. */
+                 * title's own. At most 1500 lines. */
                 extern double resot_dk_frame_wait(const char **);
                 extern double xbox_Nv2aTitleWaitFrameMax(void);
                 static int spikes;
                 const char *site = "";
                 double gpu_wait = resot_dk_frame_wait(&site);
                 double title_wait = xbox_Nv2aTitleWaitFrameMax();
-                if (ms > 50.0 && spikes < 300) {
+                if (ms > 50.0 && spikes < 1500) { /* reT2T: was 300, gone after ten levels */
                     static const char *const names[NG_SECT_COUNT] = {"hash","decode+upload","GPU draws",
                         "CPU draws","constants","present","tex lookups","flushes","pipelines","targets",
                         "tex flushes","rt checks","classify","geometry","prep","keys","state","encode"};
@@ -6183,10 +7145,10 @@ static void ng_flip(void)
                     s_ng_epoch_site[0]/(double)frames,s_ng_epoch_site[1]/(double)frames,s_ng_epoch_site[2]/(double)frames,
                     s_ng_epoch_site[3]/(double)frames,s_ng_epoch_site[4]/(double)frames);
             memset(s_ng_epoch_site,0,sizeof s_ng_epoch_site);
-            fprintf(stderr,"[HW native] texture hashes per frame: %.1f new, %.1f small, %.1f recently changed, %.1f scheduled, %.1f probe mismatch; %.0f lines read; %.1f changed\n",
+            fprintf(stderr,"[HW native] texture hashes per frame: %.1f new, %.1f small, %.1f recently changed, %.1f scheduled, %.1f probe mismatch; %.0f lines read; %.1f changed; %u in all seen only by the full look\n",
                     s_ng_hash_stat[0]/(double)frames,s_ng_hash_stat[1]/(double)frames,s_ng_hash_stat[2]/(double)frames,
                     s_ng_hash_stat[3]/(double)frames,s_ng_hash_stat[4]/(double)frames,s_ng_hash_stat[5]/(double)frames,
-                    s_ng_hash_stat[6]/(double)frames);
+                    s_ng_hash_stat[6]/(double)frames,s_ng_hash_stat[7]);
             memset(s_ng_hash_stat,0,sizeof s_ng_hash_stat);
         }
 #endif
@@ -6245,6 +7207,17 @@ static void ng_flip(void)
             (unsigned long long)s_ng.spec_ps_draws,(unsigned long long)s_ng.guest_draws,s_ng.spec_ps_count); /* RE-SoT */
         fprintf(stderr,"[HW native] direct vertex programs admitted %llu/%llu guest draws\n",
             (unsigned long long)s_ng.translated_vsh_draws,(unsigned long long)s_ng.guest_draws); /* RE-SoT: admission is not compilation success. */
+        {   /* reT2T */
+            static uint64_t p0, j0;
+            fprintf(stderr,"[HW native] draws of ready-made screen vertices: %.1f per frame, %.1f of them joined to the draw before\n",
+                frames?(double)(s_hw_stat_pass-p0)/frames:0.0,frames?(double)(s_hw_stat_joined-j0)/frames:0.0);
+            p0=s_hw_stat_pass; j0=s_hw_stat_joined;
+            static uint64_t q[4];
+            fprintf(stderr,"[HW native] GPU-program draws with the state of the one before: %.1f of %.1f per frame (%.1f with another picture, %.1f with other colours)\n",
+                frames?(double)(s_same_stat[1]-q[1])/frames:0.0,frames?(double)(s_same_stat[0]-q[0])/frames:0.0,
+                frames?(double)(s_same_stat[2]-q[2])/frames:0.0,frames?(double)(s_same_stat[3]-q[3])/frames:0.0);
+            memcpy(q,s_same_stat,sizeof q);
+        }
 #if defined(__SWITCH__)
         ng_psdef_scan(); /* reWW: test aid, off */
 #endif

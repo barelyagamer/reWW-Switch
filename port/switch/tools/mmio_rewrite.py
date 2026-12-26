@@ -149,6 +149,16 @@ def main():
         return ' RWHELDCOMMENT%d_ ' % (len(held) - 1)
     text = re.sub(r'/\*[^\n]*?\*/(?=[^\n]*;)', hold, text)
     body = rewrite(text)
+    # reT2T: D3D's fence wait (0x00495800) polls in a loop of its own; resot_fence_nap (target_hooks.c) lets threads
+    # other than the title's sleep there.
+    for label in ('loc_00495937',):
+        body = body.replace('%s: ;\n' % label, '%s: ;\n    { extern void resot_fence_nap(void); resot_fence_nap(); }\n' % label, 1)
+    # reT2T: Swap waits for the flip before the last one; one fence less there, see resot_swap_slack (target_hooks.c).
+    for label in ('loc_00492118', 'loc_00492158'):
+        body = body.replace('%s: ;\n    PUSH32(esp, 1);\n    PUSH32(esp, eax);\n' % label,
+                            '%s: ;\n    { extern uint32_t resot_swap_slack(void); eax = eax - resot_swap_slack(); }\n    PUSH32(esp, 1);\n    PUSH32(esp, eax);\n' % label, 1)
+    # reT2T: a test of the sprites' corners (RESOT_VERTEX_WATCH=1, target_hooks.c), at D3D's DrawVertices(prim, start, count).
+    body = body.replace('loc_0049B3A0: ;\n', 'loc_0049B3A0: ;\n    { extern void resot_sprite_watch(void); resot_sprite_watch(); }\n', 1)
     body = re.sub(r' ?RWHELDCOMMENT(\d+)_ ?', lambda m: ' ' + held[int(m.group(1))] + ' ', body)
     if ACCESS.search(re.sub(r'/\*.*?\*/', '', body, flags=re.S)):
         raise SystemExit("%s: a MEM*() access was left unrewritten" % src)

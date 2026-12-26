@@ -19,6 +19,7 @@
 #include "resot_runtime.h" /* RE-SoT: per-target behaviour. */
 #include "resot_file_access.h" /* RE-SoT: save files allow random writes. */
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <time.h>
 #include <stdio.h>
@@ -803,6 +804,197 @@ static void resot_trace_save_io(HANDLE handle, const char *operation,
 }
 #endif
 
+#if defined(__SWITCH__)
+/* reT2T: the raw partitions the game's start-up looks at (kernel_path.c) are small files; a memory card knows no holes in files, and at their full size they took
+ * 5.2 GB of it. The game sees the Xbox's sizes (these), what lies behind a file's end reads as zeros. 0: not one of them. */
+long long xbox_PartitionImageSize(HANDLE h)
+{
+    static const uint32_t sectors[] = { 0, 0x00465400, 0x000FA000, 0x00177000, 0x00177000, 0x00177000 };
+    const char *path = w32_handle_path(h), *p = path ? strstr(path, "/.devices/Partition") : NULL;
+    if (!p || p[19] < '1' || p[19] > '5' || strcmp(p + 20, ".img")) return 0;
+    return (long long)sectors[p[19] - '0'] * 512;
+}
+static ssize_t partition_image_read(int fd, long long size, void *buf, size_t want, long long at)
+{
+    struct stat st;
+    ssize_t got = 0;
+    if (at < 0 && (at = (long long)lseek(fd, 0, SEEK_CUR)) < 0) return -1;
+    if (at >= size) return 0;
+    if ((long long)want > size - at) want = (size_t)(size - at);
+    if (fstat(fd, &st) != 0) return -1;
+    if (at < (long long)st.st_size) {
+        got = pread(fd, buf, want < (size_t)((long long)st.st_size - at) ? want : (size_t)((long long)st.st_size - at), (off_t)at);
+        if (got < 0) return -1;
+    }
+    memset((char *)buf + got, 0, want - (size_t)got);
+    lseek(fd, (off_t)(at + (long long)want), SEEK_SET);
+    return (ssize_t)want;
+}
+/* reT2T: at every save the game first writes a filler file anew (keep_space.ksf, 2.9 MB: filler and saves together always have the same size, so that a full
+ * disk cannot spoil the next save), then the save itself (50 KB). On the memory card the filler took 0.7 s with the picture standing still (console, 25 Dec 2026).
+ * Its bytes are collected in memory now, and a helper thread writes them a moment after the game has closed the file. Whoever opens that file or lists its folder
+ * meanwhile waits, and so does the end of the program. It is written from front to back: should the program be killed in between, the file is only too short,
+ * which the game takes as room it has to make again, not as a damaged profile. RESOT_SAVE_BEHIND=0: written at once, as before. */
+#include <pthread.h>
+typedef struct { char path[MAX_PATH]; unsigned char *buf; size_t size, cap; } FillerJob;
+static struct { int fd; size_t pos; FillerJob *job; } s_filler = { -1, 0, NULL };      /* the file the game has open */
+static pthread_mutex_t s_filler_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_filler_wake = PTHREAD_COND_INITIALIZER;
+static FillerJob *s_filler_next;                                                       /* handed to the helper */
+static volatile int s_filler_busy, s_filler_hurry;
+static long filler_ms(const struct timespec *from)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)((t.tv_sec - from->tv_sec) * 1000 + (t.tv_nsec - from->tv_nsec) / 1000000);
+}
+void resot_filler_wait(void)
+{
+    struct timespec t0;
+    if (!s_filler_busy) return;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    s_filler_hurry = 1;
+    while (s_filler_busy) usleep(1000);
+    s_filler_hurry = 0;
+    fprintf(stderr, "  [SAVE] waited %ld ms for the filler file\n", filler_ms(&t0));
+}
+static int filler_path(const char *path)
+{
+    const size_t n = path ? strlen(path) : 0;
+    return n > 15 && !strcasecmp(path + n - 15, "/keep_space.ksf");
+}
+static void filler_open(int fd, const char *path, ULONG disposition)
+{
+    static int on = -1;
+    struct stat st;
+    FillerJob *j;
+    if (on < 0) { const char *e = getenv("RESOT_SAVE_BEHIND"); on = !(e && *e == '0'); }
+    if (!on || fd < 0 || s_filler.job || disposition == XBOX_FILE_OPEN || !filler_path(path) || fstat(fd, &st) != 0 || st.st_size != 0) return;
+    if (!(j = calloc(1, sizeof *j))) return;
+    j->cap = 4u << 20;
+    if (!(j->buf = malloc(j->cap))) { free(j); return; }
+    snprintf(j->path, sizeof j->path, "%s", path);
+    s_filler.pos = 0; s_filler.fd = fd; s_filler.job = j;
+}
+/* 1 = taken; 0 = another file, or no memory left (what was collected is in the file then). at: -1 the end, -2 where the last one ended */
+static int filler_write(int fd, const void *data, size_t n, long long at)
+{
+    FillerJob *j = s_filler.job;
+    if (!j || fd != s_filler.fd) return 0;
+    if (at == -1) s_filler.pos = j->size;
+    else if (at >= 0) s_filler.pos = (size_t)at;
+    if (s_filler.pos + n > j->cap) {
+        const size_t cap = s_filler.pos + n + (1u << 20);
+        unsigned char *b = cap <= (32u << 20) ? realloc(j->buf, cap) : NULL;
+        if (!b) {
+            s_filler.job = NULL; s_filler.fd = -1;
+            lseek(fd, 0, SEEK_SET);
+            if (write(fd, j->buf, j->size) < 0) fprintf(stderr, "  [SAVE] filler file: write failed (%d)\n", errno);
+            lseek(fd, (off_t)s_filler.pos, SEEK_SET);
+            free(j->buf); free(j);
+            return 0;
+        }
+        j->buf = b; j->cap = cap;
+    }
+    if (s_filler.pos > j->size) memset(j->buf + j->size, 0, s_filler.pos - j->size);
+    memcpy(j->buf + s_filler.pos, data, n);
+    s_filler.pos += n;
+    if (s_filler.pos > j->size) j->size = s_filler.pos;
+    return 1;
+}
+/* RESOT_TEST_SLOWCARD=<ms>: every 64 KB written take that long, as on a memory card (about 15 on a real one); a test for the emulator */
+static void slow_card(size_t bytes)
+{
+    static int ms = -1;
+    if (ms < 0) { const char *e = getenv("RESOT_TEST_SLOWCARD"); ms = e ? atoi(e) : 0; }
+    if (ms > 0) usleep((useconds_t)((unsigned long long)bytes * (unsigned)ms * 1000ull / 0x10000u));
+}
+static void filler_store(FillerJob *j)
+{
+    struct timespec t0;
+    size_t done = 0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int fd = open(j->path, O_WRONLY | O_CREAT, 0644), ok = fd >= 0;
+    while (ok && done < j->size) {      /* short pieces: the game's own reads and writes come in between */
+        const ssize_t put = write(fd, j->buf + done, j->size - done < 0x10000u ? j->size - done : 0x10000u);
+        if (put <= 0) ok = 0; else { done += (size_t)put; slow_card((size_t)put); }
+    }
+    if (fd >= 0 && close(fd) != 0) ok = 0;
+    fprintf(stderr, "  [SAVE] filler file: %zu of %zu bytes written behind the game in %ld ms%s\n", done, j->size, filler_ms(&t0), ok ? "" : ", FAILED");
+    free(j->buf); free(j);
+}
+static void *filler_main(void *arg)
+{
+    extern void resot_nx_thread_behind(void);
+    (void)arg;
+    resot_nx_thread_behind();
+    for (;;) {
+        FillerJob *j;
+        pthread_mutex_lock(&s_filler_lock);
+        while (!s_filler_next) pthread_cond_wait(&s_filler_wake, &s_filler_lock);
+        j = s_filler_next; s_filler_next = NULL;
+        pthread_mutex_unlock(&s_filler_lock);
+        for (int i = 0; i < 150 && !s_filler_hurry; i++) usleep(10000);      /* the save itself comes first */
+        filler_store(j);
+        __sync_synchronize();
+        s_filler_busy = 0;
+    }
+    return NULL;
+}
+/* before the game's handle is closed: its bytes, if it was the filler's; after that they go to the helper */
+void *resot_filler_take(HANDLE h)
+{
+    FillerJob *j = s_filler.job;
+    if (!j || w32_handle_fd(h) != s_filler.fd) return NULL;
+    s_filler.job = NULL; s_filler.fd = -1;
+    return j;
+}
+void resot_filler_start(void *job)
+{
+    static int helper;      /* 0 not yet, 1 running, -1 none */
+    if (!job) return;
+    resot_filler_wait();
+    if (!helper) { pthread_t t; helper = pthread_create(&t, NULL, filler_main, NULL) == 0 ? 1 : -1; }
+    if (helper < 0) { filler_store(job); return; }
+    s_filler_busy = 1;
+    pthread_mutex_lock(&s_filler_lock);
+    s_filler_next = job;
+    pthread_cond_signal(&s_filler_wake);
+    pthread_mutex_unlock(&s_filler_lock);
+}
+/* reT2T: the menus' own texts name the original console ("Please do not turn off your Xbox console."). The player's files stay as they
+ * are; in memory the words are swapped for others of the same length (MENU/<language>/..., *.mgb, UTF-16). RESOT_MENU_WORDS=0 = as on the disc. */
+static void resot_menu_words(HANDLE h, unsigned char *b, size_t n)
+{
+    static const char *const word[][2] = {
+        { "your Xbox console.",                "the Switch console" },
+        { "Your Xbox does not have enough",    "Your Switch has not got enough" },
+        { "votre console Xbox.",               "la console Switch. " },
+        { "Votre Xbox ne comporte pas assez",  "La Switch ne comporte pas assez " },
+        { "Bitte die Xbox nicht ausschalten.", "Bitte die Switch nicht abschalten" },
+        { "Ihre Xbox-Konsole",                 "Ihre Switch jetzt" },
+        { "la console Xbox.",                  "la Switch adesso" },
+        { "la consola Xbox",                   "la Switch ahora" },
+    };
+    const char *path = w32_handle_path(h), *off;
+    size_t len = path ? strlen(path) : 0;
+    if (len < 4 || strcasecmp(path + len - 4, ".mgb")) return;
+    if ((off = getenv("RESOT_MENU_WORDS")) && *off == '0') return;
+    for (size_t w = 0; w < sizeof word / sizeof word[0]; w++) {
+        const char *from = word[w][0], *to = word[w][1];
+        size_t k, c = strlen(from);
+        if (strlen(to) != c) continue;
+        for (size_t i = 0; i + 2 * c <= n; i++) {
+            if (b[i] != (unsigned char)from[0] || b[i + 1]) continue;
+            for (k = 1; k < c && b[i + 2 * k] == (unsigned char)from[k] && !b[i + 2 * k + 1]; k++) ;
+            if (k < c) continue;
+            for (k = 0; k < c; k++) b[i + 2 * k] = (unsigned char)to[k];
+            i += 2 * c - 1;
+        }
+    }
+}
+#endif
+
 /* Convert Xbox access mask + disposition to POSIX open() flags. */
 static int posix_open_flags(ACCESS_MASK access, ULONG disposition)
 {
@@ -901,6 +1093,9 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     }
 
     int fd;
+#if defined(__SWITCH__)
+    if (s_filler_busy && filler_path(host_path)) resot_filler_wait();
+#endif
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
 #if (defined(__ANDROID__) || defined(__SWITCH__)) && RESOT_RUNTIME_RETAIL
         /* RE-SoT: retail's free-space probe at XBE 0x00337414 (open
@@ -1005,6 +1200,9 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     }
 
     *FileHandle = w32_open_handle(fd, host_path);
+#if defined(__SWITCH__)
+    if (!(CreateOptions & XBOX_FILE_DIRECTORY_FILE)) filler_open(fd, host_path, CreateDisposition);
+#endif
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
@@ -1091,8 +1289,10 @@ NTSTATUS __stdcall xbox_NtReadFile(
     /* RE-SoT (Switch): a descriptor shared between handles has one position;
      * read at the explicit offset under the I/O lock (pread) instead. */
     extern int resot_nx_file_shared(int fd);
-    if (ByteOffset && ByteOffset->QuadPart >= 0 && resot_nx_file_shared(fd)) {
-        ssize_t got = pread(fd, Buffer, Length, (off_t)ByteOffset->QuadPart);
+    const long long image = xbox_PartitionImageSize(FileHandle);
+    if (image || (ByteOffset && ByteOffset->QuadPart >= 0 && resot_nx_file_shared(fd))) {
+        ssize_t got = image ? partition_image_read(fd, image, Buffer, Length, ByteOffset ? ByteOffset->QuadPart : -1)
+                            : pread(fd, Buffer, Length, (off_t)ByteOffset->QuadPart);
         if (got < 0) { IoStatusBlock->Status = STATUS_UNSUCCESSFUL; IoStatusBlock->Information = 0; return STATUS_UNSUCCESSFUL; }
         IoStatusBlock->Information = (ULONG_PTR)got;
         IoStatusBlock->Status = (got == 0 && Length > 0) ? STATUS_END_OF_FILE : STATUS_SUCCESS;
@@ -1129,6 +1329,9 @@ NTSTATUS __stdcall xbox_NtReadFile(
         IoStatusBlock->Status = STATUS_END_OF_FILE;
         return STATUS_END_OF_FILE;
     }
+#if defined(__SWITCH__)
+    if (n > 64 && n <= 0x40000) resot_menu_words(FileHandle, (unsigned char *)Buffer, (size_t)n);
+#endif
     IoStatusBlock->Status = STATUS_SUCCESS;
     if (Event) SetEvent(Event);
     return STATUS_SUCCESS;
@@ -1154,6 +1357,17 @@ NTSTATUS __stdcall xbox_NtWriteFile(
 #if defined(__SWITCH__)
     /* RE-SoT (Switch): a shared descriptor (see NtCreateFile) writes at the
      * explicit offset under the I/O lock. */
+    if (filler_write(fd, Buffer, Length, !ByteOffset ? -2 : ByteOffset->QuadPart == -1 ? -1 : ByteOffset->QuadPart >= 0 ? ByteOffset->QuadPart : -2)) {
+        IoStatusBlock->Information = Length;
+        IoStatusBlock->Status = STATUS_SUCCESS;
+        if (Event) SetEvent(Event);
+        return STATUS_SUCCESS;
+    }
+    {   /* reT2T: a partition image is only as long as what was written so far; Horizon wants no gap before a write */
+        struct stat st;
+        if (ByteOffset && ByteOffset->QuadPart > 0 && xbox_PartitionImageSize(FileHandle) && fstat(fd, &st) == 0 && (long long)st.st_size < ByteOffset->QuadPart)
+            ftruncate(fd, (off_t)ByteOffset->QuadPart);
+    }
     { extern int resot_nx_file_shared(int fd);
       if (ByteOffset && ByteOffset->QuadPart >= 0 && resot_nx_file_shared(fd)) {
         ssize_t put = pwrite(fd, Buffer, Length, (off_t)ByteOffset->QuadPart);
@@ -1193,6 +1407,9 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     /* RE-SoT: see the bounded save diagnostics above. */
     resot_trace_save_io(FileHandle, "WRITE", ByteOffset, Length, n);
 #endif
+#if defined(__SWITCH__)
+    if (n > 0) slow_card((size_t)n);
+#endif
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
@@ -1214,7 +1431,11 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
         /* RE-SoT: same lifetime rule as the guest NtClose bridge below. */
         xbox_dir_context_drop(Handle);
 #endif
+#if defined(__SWITCH__)
+        { void *job = resot_filler_take(Handle); CloseHandle(Handle); resot_filler_start(job); }
+#else
         CloseHandle(Handle);
+#endif
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_HANDLE;
@@ -1227,6 +1448,9 @@ NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
     if (!xbox_path || !posix_object_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
     XBOX_TRACE(XBOX_LOG_FILE, "NtDeleteFile: %s", host_path);
+#if defined(__SWITCH__)
+    if (s_filler_busy && filler_path(host_path)) resot_filler_wait();
+#endif
     if (unlink(host_path) == 0) return STATUS_SUCCESS;
     if (rmdir(host_path)  == 0) return STATUS_SUCCESS;
     return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -1253,6 +1477,10 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
     if (FileInformationClass != XboxFilePositionInformation) {
         if ((dir_path ? stat(dir_path, &st) : fstat(fd, &st)) != 0)
             return STATUS_UNSUCCESSFUL;
+#if defined(__SWITCH__)
+        if (!dir_path && xbox_PartitionImageSize(FileHandle)) st.st_size = xbox_PartitionImageSize(FileHandle);
+        if (!dir_path && s_filler.job && fd == s_filler.fd) st.st_size = (off_t)s_filler.job->size;
+#endif
     }
 
     switch (FileInformationClass) {
@@ -1281,6 +1509,9 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
             off_t pos = lseek(fd, 0, SEEK_CUR);
+#if defined(__SWITCH__)
+            if (s_filler.job && fd == s_filler.fd) pos = (off_t)s_filler.pos;
+#endif
             if (pos < 0) return STATUS_UNSUCCESSFUL;
             info->CurrentByteOffset.QuadPart = pos;
             IoStatusBlock->Status = STATUS_SUCCESS;
@@ -1322,6 +1553,13 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
     switch (FileInformationClass) {
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
+#if defined(__SWITCH__)
+            if (s_filler.job && fd == s_filler.fd && info->CurrentByteOffset.QuadPart >= 0) {
+                s_filler.pos = (size_t)info->CurrentByteOffset.QuadPart;
+                IoStatusBlock->Status = STATUS_SUCCESS;
+                return STATUS_SUCCESS;
+            }
+#endif
             if (lseek(fd, (off_t)info->CurrentByteOffset.QuadPart, SEEK_SET) < 0)
                 return STATUS_UNSUCCESSFUL;
             IoStatusBlock->Status = STATUS_SUCCESS;
@@ -1433,6 +1671,9 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
     const char* xbox_path = get_xbox_path(ObjectAttributes);
     if (!xbox_path || !posix_object_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
+#if defined(__SWITCH__)
+    if (s_filler_busy && filler_path(host_path)) resot_filler_wait();
+#endif
     if (stat(host_path, &st) != 0)
         return STATUS_OBJECT_NAME_NOT_FOUND;
 
@@ -1512,6 +1753,9 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         if (ctx->dir) { closedir(ctx->dir); ctx->dir = NULL; }
         const char* dpath = w32_handle_path(FileHandle);
         if (!dpath) { LeaveCriticalSection(&s_dir_cs); return STATUS_UNSUCCESSFUL; }
+#if defined(__SWITCH__)
+        if (s_filler_busy && strstr(dpath, "UDATA")) resot_filler_wait();
+#endif
         ctx->dir = opendir(dpath);
         if (!ctx->dir) {
             LeaveCriticalSection(&s_dir_cs);

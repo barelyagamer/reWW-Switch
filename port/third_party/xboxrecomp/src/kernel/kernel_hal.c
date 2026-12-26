@@ -839,6 +839,14 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
         *Result = AV_PACK_HDTV
                 | (AV_STANDARD_NTSC_M << AV_STANDARD_SHIFT)
                 | AV_REFRESH_60Hz;
+        /* reT2T: a game that asks for a widescreen mode (D3DPRESENTFLAG_WIDESCREEN) gets E_FAIL
+         * from CreateDevice unless this word says the TV is 16:9 (D3D 0x004EBA0C, bit 0x00010000).
+         * Same answer as XC_VIDEO in kernel_xbox.c. */
+        {
+            const char *wide = getenv("RESOT_NATIVE_WIDE");
+            if (wide && *wide == '1')
+                *Result |= AV_SCREEN_WIDE;
+        }
         break;
 
     case AV_OPTION_QUERY_MODE:

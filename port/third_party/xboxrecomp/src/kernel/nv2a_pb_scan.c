@@ -222,19 +222,26 @@ static uint32_t s_recent_word, s_recent_segment, s_recent_segment_word;
  * as commands: console 2026-12-03, a new area after 50,547 flips, while the
  * executor was stalled 0.5 s building pipelines: green screen, bad GET_REPORT
  * and surface addresses, then a fault in put_pixel. */
+extern uint32_t g_pb_param_va;
 static volatile int s_pb_lost;
+int nv2a_pb_stream_lost(void) { return s_pb_lost; }
 static uint32_t s_pb_lost_segments, s_pb_force_at;
 
 void nv2a_pb_dump_recent(const char *why)
 {
-    static int done;
+    static int done;   /* RE-SoT (2026-12-08): the first 4 losses, was the first only */
     s_pb_lost = 1;
-    if (done) return;
-    done = 1;
+    if (done >= 4) return;
+    done++;
     fprintf(stderr, "[PB] stream lost (%s). Segments, oldest first:\n", why);
     for (uint32_t i = 0; i < 16; i++) {
         uint32_t at = (s_recent_segment + i) & 15u;
         fprintf(stderr, "[PB]   %08X -> %08X\n", s_recent_segments[at].start, s_recent_segments[at].put);
+    }
+    if (g_pb_param_va) {     /* reT2T: the words up to the one being run, from the ring (nv2a_pb_exec_pairs keeps no copy) */
+        const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+        for (uint32_t at = g_pb_param_va - 4 * 63; at != g_pb_param_va + 4; at += 4)
+            if (at >= XBOX_CONTIG_BASE) fprintf(stderr, "[PB]   ring %08X: %08X\n", at, *(const uint32_t *)(mem + at));
     }
     /* The current segment: its start and its last words. A JUMP or CALL anywhere
      * in it is printed too, as those are what can carry the walk past PUT. */
@@ -443,6 +450,8 @@ static void pb_scan_to(uint32_t start_va, uint32_t put_va)
         else
             s_pb_force_at = 0;
     }
+    if (s_survey < 0) s_survey = getenv("RECOMP_PB_SCAN") != NULL;
+    const int plain = s_exec_enabled > 0 && !s_survey && !s_pb_force_at;
     while (va != put_va && words < 0x100000u && !s_pb_lost) {
         uint32_t w;
 
@@ -455,6 +464,22 @@ static void pb_scan_to(uint32_t start_va, uint32_t put_va)
             break;
         }
         w = *(const uint32_t *)(mem + va);
+        __builtin_prefetch(mem + va + 128);
+        if (plain) {
+            /* reT2T: a run of "one method, one word" commands (nv2a_pb_exec.c); only its first word is kept for the report
+             * of a lost stream, which reads the rest from the ring itself. */
+            extern uint32_t nv2a_pb_exec_pairs(const uint32_t *w, uint32_t words, uint32_t va);
+            uint32_t end = put_va > va ? put_va : XBOX_CONTIG_BASE + 0x04000000u - 4, n;
+            if (end > XBOX_CONTIG_BASE + 0x04000000u - 4) end = XBOX_CONTIG_BASE + 0x04000000u - 4;
+            n = nv2a_pb_exec_pairs((const uint32_t *)(mem + va), (end - va) / 4, va);
+            if (n) {
+                s_recent_words[s_recent_word].va = va;
+                s_recent_words[s_recent_word].word = w;
+                s_recent_word = (s_recent_word + 1) & (PB_RECENT_WORDS - 1u);
+                va += n * 4; words += n;
+                continue;
+            }
+        }
         if (pb_control_out_of_memory(w))
             w = nv2a_pb_settle_word(va, w, "control word");
         s_recent_words[s_recent_word].va = va;

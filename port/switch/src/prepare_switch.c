@@ -12,8 +12,8 @@
  * the keys this console met (shadercache/combiners.txt, nv2a_hw_native.inc).
  *
  * Vertex programs are the game's own, so none ship with the port: they are read
- * from the player's game files. shaders.bin holds all of them (1754 records, 700
- * different programs): {8-byte id, size, 2078h | instructions << 16, NV2A
+ * from the player's game files. shaders.bin holds nearly all of them (410 records, 290
+ * different programs, after a 4-byte version): {8-byte id, size, 2078h | instructions << 16, NV2A
  * instructions}. The few made elsewhere are learnt in shadercache/vertex.txt.
  *
  * RESOT_PREPARE=0 skips this; B (or +) on the screen skips the rest until the
@@ -153,6 +153,9 @@ static unsigned read_game_programs(const char *game_dir)
     fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
     if (n > 0 && n <= (16 << 20) && (data = malloc((size_t)n)) != NULL && fread(data, 1, (size_t)n, f) != (size_t)n) n = 0;
     fclose(f);
+    /* reT2T: The Two Thrones' file starts with its version, 0x00010002 (checked by the game at 0x000C2878);
+     * Warrior Within's has none. */
+    if (data && n >= 20 && data[0] == 2 && !data[1] && data[2] == 1 && !data[3]) at = 4;
     while (data && at + 16 <= n) {
         uint32_t size, head, count;
         memcpy(&size, data + at + 8, 4);
@@ -379,6 +382,13 @@ void resot_nx_prepare_shaders(const char *game_dir)
             if (i < resot_builtin_combiner_met) s_met = missing + 1;
             s_keys[missing++] = s_keys[i];
         }
+    /* reT2T: without the shader pack nearly 6,600 surfaces are missing, and a console takes about 0.6 s for each (WW's logs: 700 in 434 s):
+     * over an hour before the first start. Then only those met while playing and the game's vertex programs are built here (about 400: 4 minutes);
+     * the others are built in the background when the game first asks for one. RESOT_PREPARE=2 = all of them (that is how the pack is made). */
+    if (missing > s_met + 700 && !(env && *env == '2')) {
+        fprintf(stderr, "[PREPARE] no shader pack: %u surfaces are left to be built when the game asks for them\n", missing - s_met);
+        s_count = s_met;
+    } else
     s_count = missing;
     s_vs_seen = calloc(VS_SEEN, sizeof *s_vs_seen);
     programs = read_game_programs(game_dir);
