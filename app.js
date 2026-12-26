@@ -51,8 +51,16 @@ async function downloadSink() {
   const id = Math.random().toString(36).slice(2);
   const chan = new MessageChannel();
   let wake = null, credit = 0;
-  chan.port1.onmessage = (e) => { if (e.data === 'pull') { credit++; if (wake) { wake(); wake = null; } } };
+  let known;
+  const taken = new Promise((r) => (known = r));
+  chan.port1.onmessage = (e) => {
+    if (e.data === 'known') known();
+    else if (e.data === 'pull') { credit++; if (wake) { wake(); wake = null; } }
+  };
   sw.postMessage({ type: 'stream', id, name: ZIP_NAME }, [chan.port2]);
+  // The worker must know the download before the browser asks for it. A worker left from an earlier visit
+  // does not answer: two seconds are enough for it.
+  await Promise.race([taken, new Promise((r) => setTimeout(r, 2000))]);
   const frame = document.createElement('iframe');
   frame.hidden = true;
   frame.src = `./__reww_download__/${id}/${ZIP_NAME}`;

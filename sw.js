@@ -8,7 +8,9 @@ self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 
 self.addEventListener('message', (e) => {
-  if (e.data && e.data.type === 'stream') pending.set(e.data.id, { port: e.ports[0], name: e.data.name });
+  if (!e.data || e.data.type !== 'stream') return;
+  pending.set(e.data.id, { port: e.ports[0], name: e.data.name });
+  e.ports[0].postMessage('known');
 });
 
 self.addEventListener('fetch', (e) => {

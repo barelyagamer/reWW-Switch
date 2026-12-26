@@ -1,10 +1,10 @@
 {
- "version": "1.0",
+ "version": "2.0",
  "files": [
   {
    "path": "WarriorWithin.nro",
-   "size": 33256510,
-   "sha256": "040d9f7be3a9a54a758f4433c12c44bd7043ff0aec42c1f6a665a8baa06ada42"
+   "size": 31323198,
+   "sha256": "fe01d1a7567ade00d04723b7b20d4b244881d89808f129f67960df1483983775"
   },
   {
    "path": "shadercache/dk1-f-4bb700d784457dff.dksh",
@@ -37,14 +37,19 @@
    "sha256": "8770d8b742f2e466231e184d34b1ee552a1af4621c7bc245f0c267866eb670fe"
   },
   {
-   "path": "shadercache/dk1-v-9beb4f564c94998d.dksh",
-   "size": 14592,
-   "sha256": "0e6bf0dfa5f59f2ad5f594938974f4d9e008b6b3a48445aa7692120199b374c4"
+   "path": "shadercache/dk1-v-4a49094d44e77528.dksh",
+   "size": 1024,
+   "sha256": "d7d9a696da7e1b7b5aa9cec88bb75c75c9dd034d9c6e6f4da83f345113e0b8c6"
   },
   {
-   "path": "shadercache/dk1-v-a85d327e6a6fd971.dksh",
+   "path": "shadercache/dk1-v-517147de81d292a5.dksh",
+   "size": 14592,
+   "sha256": "da82c96eccab319abb29659b79b12a198d76cc7b2585f4a9e8ca240f66beb426"
+  },
+  {
+   "path": "shadercache/dk1-v-92b0d0b71ca2dc3e.dksh",
    "size": 23296,
-   "sha256": "03e0ea2e5b81cca0c61b97602344c672246cbdb3f92577311b080be99b0786ae"
+   "sha256": "6d87612073b58340c11c9dc3ce6075b775518ec7a00f70fc70e203bf33060f67"
   },
   {
    "path": "shadercache/dk1-v-c21e5c4b33c11002.dksh",
@@ -52,14 +57,9 @@
    "sha256": "f029c2794b81c901f98dd0079ac92fcdfbfaada52abe79d38415e84a9918a4c5"
   },
   {
-   "path": "shadercache/dk1-v-ef5e093e685a5f6b.dksh",
-   "size": 1280,
-   "sha256": "5818ac3f47abc8f6ad110187c7f033f7d4f23afd4db1da96c83ffc623fb214b6"
-  },
-  {
    "path": "shadercache/shaders.pack",
-   "size": 9762864,
-   "sha256": "290bf0e701065131bfe765c696daca55ab7226a076aa8920bdf03fcc12b490db"
+   "size": 10837168,
+   "sha256": "19f26509e22560a7ecf9d9a71194bf4ee334f01512afcdb4c5d1cd1ddfe476f5"
   }
  ]
 }
