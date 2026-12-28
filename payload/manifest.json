@@ -1,10 +1,10 @@
 {
- "version": "2.0",
+ "version": "2.1",
  "files": [
   {
    "path": "WarriorWithin.nro",
-   "size": 31323198,
-   "sha256": "fe01d1a7567ade00d04723b7b20d4b244881d89808f129f67960df1483983775"
+   "size": 33084478,
+   "sha256": "cd77596b1a9bec9c4cdca97938e65419ff2d4ebf3e24fec6af49f089a8f0c732"
   },
   {
    "path": "shadercache/dk1-f-4bb700d784457dff.dksh",
