@@ -209,7 +209,11 @@ if(RESOT_PIN_REGS)
     # touch guest registers reserve them (RESOT_PIN_FILES below, and the lifted code).
     # The rest of the runtime, the graphics thread with it, has x19..x28 as usual
     # (nv2a_pb_exec.c: 10% fewer loads, 14% fewer stores) and saves them like a library.
-    set(RESOT_PIN_FLAGS -ffixed-x19 -ffixed-x20 -ffixed-x21 -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 -DRESOT_PIN_TU=1)
+    # 2026-12-28 (found in the Driv3r port): GCC 16.1's late-combine step can delete a store
+    # to a pinned register that a later join of several ways still reads, in builds with a
+    # profile. Off for every file that holds the guest's registers.
+    set(RESOT_PIN_FLAGS -ffixed-x19 -ffixed-x20 -ffixed-x21 -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 -DRESOT_PIN_TU=1
+        -fno-late-combine-instructions)
     list(APPEND RESOT_DEFINES RESOT_PIN_REGS=1)
     set(RESOT_PIN_ARG "--pinned" "--pin-base")
     message(STATUS "reWW: guest registers pinned to x19..x25, memory base to x26")
@@ -504,7 +508,7 @@ if(RESOT_LOCALIZE_REGS)
     if(RESOT_FP_CALLS)
         set(FPDELTA "${CMAKE_BINARY_DIR}/fpdelta.txt")
         file(GLOB_RECURSE FPDELTA_GEN "${GAME_DIR}/gen/*.c")
-        file(GLOB FPDELTA_HOST "${GAME_DIR}/*.c")
+        file(GLOB FPDELTA_HOST "${GAME_DIR}/*.c" "${GAME_DIR}/fp_depths.txt")
         set(FPDELTA_NATIVE "")
         foreach(f ${FPDELTA_HOST})
             file(STRINGS "${f}" defs REGEX "^void sub_[0-9A-Fa-f]+\\(void\\)")
@@ -757,7 +761,7 @@ if(RESOT_MEMTRACE)
 endif()
 
 nx_generate_nacp(OUTPUT "${CMAKE_BINARY_DIR}/reWW.nacp"
-    NAME "Warrior Within" AUTHOR "Barely A Gamer (port), based on reWW by FulGerNet" VERSION "2.0")
+    NAME "Warrior Within" AUTHOR "Barely A Gamer (port), based on reWW by FulGerNet" VERSION "2.1")
 if(EXISTS "${HOST}/icon.jpg")
     nx_create_nro(reWW NACP "${CMAKE_BINARY_DIR}/reWW.nacp" ICON "${HOST}/icon.jpg")
 else()

@@ -173,6 +173,13 @@ GOTO_TO = re.compile(r"\bgoto\s+(loc_[0-9A-Fa-f]+)\s*;")
 ANY_GOTO = re.compile(r"\bgoto\b")
 RETURN = re.compile(r"\breturn\b")
 OPAQUE_FLOW = re.compile(r"RECOMP_ITAIL|RECOMP_DISPATCH|\bsetjmp\b|\blongjmp\b|\bswitch\b")
+# Griffin fix (2026-12-28): `if (cond) { ...; sub_X(); return; }` is a conditional
+# tail jump: when the condition is false the code after it goes on with the same
+# depth. It was taken for the end of the path, so everything behind it was left
+# out: sub_004824BE (it leaves one more value) counted as "no change", and its
+# caller, the game's exp(), read the wrong slot: exp(x) = 1 for small x. Every
+# speed with drag stayed at 0: the Griffin hung in the air.
+COND = re.compile(r"^\s*if\b")
 UNCOND = re.compile(r"^\s*goto\s+loc_[0-9A-Fa-f]+\s*;\s*$")
 
 
@@ -227,13 +234,18 @@ def _depths(body, pp, deltas=None, rets=None):
             if CALL.search(code):
                 if TOKEN.search(code):
                     raise Unknown("x87 access on a call line")
-                d += _call_delta(code, deltas)
-                if d < -8 or d > 8:
+                after = d + _call_delta(code, deltas)
+                if after < -8 or after > 8:
                     raise Unknown("depth")
                 if RETURN.search(code):  # a tail call
                     if rets is not None:
-                        rets.add(d)
-                    d = None
+                        rets.add(after)
+                    if not COND.match(code):
+                        d = None
+                elif COND.match(code) and after != d:
+                    raise Unknown("conditional call changes the depth")
+                else:
+                    d = after
                 continue
             g = GOTO_TO.search(code)
             if ANY_GOTO.search(code) and not g:
@@ -250,7 +262,7 @@ def _depths(body, pp, deltas=None, rets=None):
                         changed = True
                 if RETURN.search(code) and rets is not None:
                     rets.add(d)
-                if UNCOND.match(code) or RETURN.search(code):
+                if UNCOND.match(code) or (RETURN.search(code) and not COND.match(code)):
                     d = None
                 continue
             run.d = d
@@ -295,7 +307,7 @@ def translate_cfg(body, deltas=None):
             code, sep, comment = line.partition("/*")
             if LABEL.match(line):
                 name = line.split(":")[0]
-                d = at.get(name, d if d is not None else 0)
+                d = at.get(name, d)      # None: no path leads here (left as it is)
                 out.append(line)
                 continue
             if d is None:
@@ -307,10 +319,12 @@ def translate_cfg(body, deltas=None):
                 run.d, run.top_d = d, None
                 out.append("    " + run.spill())
                 out.append(line)
-                d += _call_delta(code, deltas)
                 if RETURN.search(code):
-                    d = None
-                elif d > 0:
+                    if not COND.match(code):
+                        d = None
+                    continue
+                d += _call_delta(code, deltas)
+                if d > 0:
                     out.append("    " + " ".join("L_F[%d] = g_fp_stack[(L_fpT0 - %du) & 7u];" % (r, r + 1) for r in range(d)))
                 continue
             if GOTO_TO.search(code) or RETURN.search(code):
@@ -318,7 +332,7 @@ def translate_cfg(body, deltas=None):
                     run.d, run.top_d = d, None   # a call may have moved the stored top
                     out.append("    " + run.spill())
                 out.append(line)
-                if UNCOND.match(code) or RETURN.search(code):
+                if UNCOND.match(code) or (RETURN.search(code) and not COND.match(code)):
                     d = None
                 continue
             run.d = d

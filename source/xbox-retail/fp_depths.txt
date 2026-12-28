@@ -1,0 +1,23 @@
+# x87 stack depth change of the C library's maths routines, for port/switch/tools/fpdelta.py.
+# Their error paths go through code it cannot follow. Measured by running each one on the Mac
+# (0.5, -0.25, 0, 1, -1, 3.7, 1e6, 1e20, -1e300, 1e-310, both infinities, NaN): the same on every
+# path that returns. exp (0047F9AC) and its helper 004824BE are left out on purpose: one of the
+# helper's paths returns to the caller's caller, so their callers keep the run-time stack.
+sub_0047E478 1
+sub_0047E47C -1
+sub_0047E497 1
+sub_0047E39C 1
+sub_0047FFD4 0
+sub_0047FFE8 1
+sub_004803D8 0
+sub_004803EC 1
+sub_0048026C 0
+sub_00480280 1
+sub_00480530 0
+sub_00480544 1
+sub_004805E0 0
+sub_004805F4 1
+sub_00480764 1
+sub_00480AA0 0
+sub_00480AB4 1
+sub_00480B54 1

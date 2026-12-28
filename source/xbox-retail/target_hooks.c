@@ -1682,37 +1682,23 @@ void sub_001FBB00(void)   /* the camera asks: *[esp + 4] = Rotation is Inverted 
     GMEM32(out) = !inverted;
 }
 
-/* ── Load Game: a save's eighth place played the ending film ───────────────────────────────────────────────────────────
+/* ── Load Game: a save played the ending film, or the game crashed ─────────────────────────────────────────────────────
  * sub_00015B90 (a save chosen in Load Game) first asks whether the save is one of the two endings: the number of its place
  * in the story, low six bits 0x34 / 0x35 = film 4 / 5 instead of a level. The slots are 0x214 bytes each from 0x005B5B28:
- * +0 = index of the save's place in the table [0x005E314C] (the number is at entry + 0x94), +4 = the first number of the file
- * name. The game's own code looks up the SECOND one in the table, so the save files whose first number happens to point at an
- * ending's entry (07_xxxx.sav, see PROGRESS 2026-12-26) play the film and go back to the menu: they cannot be loaded.
- * The entry that is looked at by mistake hides its ending bits while the game decides; the save's own entry is not touched.
+ * +0 = the save's entry in the table [0x005E314C] (the number is at entry + 0x94), +4 = the first number of the file name.
+ * The game's own code looks up the SECOND one in the table. The table has one entry per save in the list, the file numbers
+ * go on counting: a number inside it asks another save (07_xxxx.sav next to an ending: the film, PROGRESS 2026-12-26), a
+ * number behind it reads whatever lies there in memory, mostly 0, else a wild address: a crash (2026-12-28, 22_1561.sav
+ * with three saves in the list). prefetch_rules.txt (loc_00015BCF) asks the save's own entry when this says so.
  * RESOT_SAVE_FILM=1 = the game's own way. */
-extern void sub_00015B90_gen(void);
-void sub_00015B90(void)
+int resot_save_own_place(void)
 {
     static int original = -1;
-    uint32_t menu = GMEM32(0x0091EB2Cu), table = GMEM32(0x005E314Cu), slot, own, asked, kind, number = 0, hidden = 0;
     if (original < 0) { const char *e = getenv("RESOT_SAVE_FILM"); original = e && *e == '1'; }
-    if (!original && camera_va(menu) && camera_va(table) && camera_va(menu + 0x3Cu) && GMEM32(menu + 0x3Cu) < 53u) {
-        slot = 0x005B5B28u + GMEM32(menu + 0x3Cu) * 0x214u;
-        if (GMEM32(slot) < 4096u && GMEM32(slot + 4u) < 4096u && camera_va(table + 4u * GMEM32(slot)) && camera_va(table + 4u * GMEM32(slot + 4u))) {
-            own = GMEM32(table + 4u * GMEM32(slot)); asked = GMEM32(table + 4u * GMEM32(slot + 4u));
-            if (own != asked && camera_va(own + 0x94u) && camera_va(asked + 0x94u)) {
-                number = GMEM32(asked + 0x94u); kind = number & 0x3Fu;
-                if ((kind == 0x34u || kind == 0x35u) && (GMEM32(own + 0x94u) & 0x3Fu) != kind) {
-                    fprintf(stderr, "[SAVES] slot %u is place %u, not the ending %u at entry %u: loading it\n", GMEM32(slot + 4u),
-                            GMEM32(own + 0x94u), number, GMEM32(slot + 4u));
-                    hidden = asked; GMEM32(hidden + 0x94u) = number | 0x3Fu;
-                }
-            }
-        }
-    }
-    sub_00015B90_gen();
-    if (hidden) GMEM32(hidden + 0x94u) = number;
+    return !original;
 }
+extern void sub_00015B90_gen(void);
+void sub_00015B90(void) { sub_00015B90_gen(); }
 
 /* ── RESOT_TEST_CLOCK=<us a picture>,<unevenness in us>, a test ──
  * The frame clock 0x000DA5F0 reads the time (0x00028DE0) at 0x000DA60F; prefetch_rules.txt hands what it read through here. Pictures then follow each other for

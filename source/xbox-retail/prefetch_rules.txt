@@ -97,3 +97,6 @@ sub_0039F5F0 loc_0039FA31 MEM32(esp + 0x68u) = resot_fire_steps(ecx + 0xD4u, esp
 sub_0039F5F0 loc_0039FAAC uint32_t f_b = resot_fire_book(ebp, ebx, MEM32(esp + 0x134u)); if (f_b == 1u) goto loc_0039FABB; if (f_b) goto loc_0039FC09;
 # sub_000DA5F0 (the frame clock): RESOT_TEST_CLOCK, a test (target_hooks.c).
 sub_000DA5F0 loc_000DA614 uint64_t tc_t = resot_test_clock((uint64_t)edx << 32 | eax); eax = (uint32_t)tc_t; edx = (uint32_t)(tc_t >> 32);
+# sub_00015B90 (a save chosen in Load Game): the game looked the file's number up in the table of the saves' places, past its end; the save's own
+# entry instead (target_hooks.c, resot_save_own_place).
+sub_00015B90_gen loc_00015BCF if (resot_save_own_place()) { ecx = MEM32(0x91EB2Cu); edi = MEM32(ecx + 0x3Cu); edx = MEM32(0x5E314Cu); esi = edi * 0x214u; ecx = MEM32(esi + 0x5B5B2Cu); eax = MEM32(MEM32(edx + MEM32(esi + 0x5B5B28u) * 4u) + 0x94u) & 0x3Fu; if (eax == 0x34u) goto loc_00015BFD; if (eax == 0x35u) goto loc_00015C31; goto loc_00015C60; }

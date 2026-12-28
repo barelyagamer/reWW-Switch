@@ -124,11 +124,17 @@ Up/Down picks a row, A changes it, and B closes the menu. Settings are saved in
 Saves are kept in `SD:/switch/reWW/saves/`. Back up that folder before replacing the SD card or deleting
 the game.
 
-## Updating from version 1
+## Updating from an older version
 
 Replace `WarriorWithin.nro` in `SD:/switch/reWW/` with the one from the
 [latest release](https://github.com/barelyagamer/reWW-Switch/releases/latest). Saves, settings and an installed
-HOME-screen icon keep working. The first start after the update prepares the shaders once more.
+HOME-screen icon keep working. Coming from version 1, the first start prepares the shaders once more.
+
+## What's new in version 2.1
+
+- The Giant Griffin attacks. In versions 1 and 2.0 it could hover in the air forever, and the story could not go on.
+- Loading a save after going back to the main menu no longer crashes (a mistake in the original game).
+- Smoke, dust and sparks slow down in the air as on the Xbox.
 
 ## What's new in version 2
 

@@ -237,6 +237,7 @@ PRELUDE.append("#define RESOT_RL_POINTS")
 PRELUDE.append("#define RP(a) ((uint8_t *)((uintptr_t)(uint32_t)(a) + g_xbox_mem_base_ro))")
 PRELUDE.append("extern uint32_t resot_mesh_tris(uint32_t frame, uint32_t out, uint32_t nrm, uint32_t tri, uint32_t def, uint32_t uvoff);")
 PRELUDE.append("extern uint32_t resot_box_outside(uint32_t obj, uint32_t box);")
+PRELUDE.append("extern int resot_save_own_place(void);")
 PRELUDE.append("extern uint32_t resot_fire_book(uint32_t part, uint32_t emit, uint32_t obj); extern uint32_t resot_fire_steps(uint32_t rest, uint32_t time, uint32_t out); extern uint64_t resot_test_clock(uint64_t now);")
 PRELUDE.append("static inline __attribute__((always_inline)) RlV rl_pt(uint32_t a) { uint64_t lo; float z; __builtin_memcpy(&lo, RP(a), 8); "
                "__builtin_memcpy(&z, RP(a) + 8, 4); RlVq q = (RlVq)rl_vs(z); return (RlV)__builtin_shufflevector((RlVq){lo, 0}, q, 0, 2); }")
@@ -760,6 +761,18 @@ def rewrite_body_line(line):
 INLINE_COMMENT = re.compile(r"/\*.*?\*/")
 
 
+# 2026-12-28: fsin, fcos, fptan, fsincos, fprem and fprem1 finish at once here, so the
+# status flag "not finished" (C2) must be clear after them. The lifted code reads
+# that flag through the last compare's result (`fnstsw ax; sahf; jp`), and after a
+# compare with an invalid number it stayed set: the C library's sin/cos/tan then
+# went round their reduction loop forever.
+FTRIG = re.compile(r"^(\s*\S.*?) (/\* (?:fsin|fcos|fptan|fsincos|fprem1?) \*/\s*)$")
+
+
+def finish_ftrig(line):
+    return FTRIG.sub(r"\1 g_fp_cmp = 0; g_fp_cc = 0; \2", line)
+
+
 def hoist_comments(line):
     if "/*" not in line or line.lstrip().startswith("#") or line.rstrip().endswith("\\"):
         return line
@@ -795,7 +808,7 @@ def main():
         src = fix_flag_joins.fix_text(src, flag_stats)
     src = src.split("\n")
     hoisted = sum(1 for l in src if hoist_comments(l) is not l)
-    src = [hoist_comments(l) for l in src]
+    src = [finish_ftrig(hoist_comments(l)) for l in src]
     out = [("#define RLV_PLAIN_MEM 1\n" if barrier else "") + PRELUDE_TEXT]
     # reWW: --keep-xbox-ptr (the folded files, RESOT_PLAIN_FOLD): plain memory but the
     # header's XBOX_PTR (the aperture fold); their MMIO helpers use it at file scope.

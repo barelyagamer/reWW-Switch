@@ -11,6 +11,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fp_static as fs  # noqa: E402
+from localize_regs import hoist_comments  # noqa: E402  (the same text localize_regs.py works on)
 
 
 def open_if_changed(path):
@@ -55,9 +56,15 @@ def main():
                 j = i + 2
                 while j < len(lines) and lines[j] != "}":
                     j += 1
-                bodies[m.group(1)] = lines[i + 2:j]
+                bodies[m.group(1)] = [hoist_comments(l) for l in lines[i + 2:j]]
                 i = j + 1
     deltas = {}
+    known = os.path.join(gen, os.pardir, "fp_depths.txt")   # measured ones (C library)
+    if os.path.exists(known):
+        for l in open(known):
+            p = l.split("#", 1)[0].split()
+            if len(p) == 2:
+                deltas[p[0]] = int(p[1])
     for _ in range(40):
         new = 0
         for n, body in bodies.items():
