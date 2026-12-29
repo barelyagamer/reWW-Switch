@@ -263,7 +263,16 @@ void xbox_WatchInit(void);
 /** Base VA for kernel data exports (XboxHardwareInfo, XboxKrnlVersion, etc.)
  *  These are kernel exports that are DATA, not functions. The game reads
  *  their thunk entries and dereferences them to access the data. */
+/* RE-WW: the inherited 0x00740000 lies in Warrior Within's own .data (0x0058C800..0x0095A8DC), in the 1.5 MB block at 0x005F53C0 that
+ * the films with many sound tracks and the level loader fill. They wrote over the exports: after the ending film the signature key was
+ * no longer the one the profiles are signed with ("The Profile ... is damaged", and what was saved then was refused at the next start),
+ * the thread type and the tick count were garbage (player's report of 2026-12-29: sound of the ending in a loop, a freeze after the
+ * credits). The page now lies between the end of the image (0x0097B160) and the stack (0x00A00000). */
+#if defined(REWW_RUNTIME) && REWW_RUNTIME
+#define XBOX_KERNEL_DATA_BASE   0x00980000
+#else
 #define XBOX_KERNEL_DATA_BASE   0x00740000
+#endif
 #define XBOX_KERNEL_DATA_SIZE   4096   /* 4 KB - plenty for all data exports */
 
 /* Offsets within the kernel data area */

@@ -164,6 +164,7 @@ set(HOST_SOURCES
     ${HOST}/src/splash_switch.c
     ${HOST}/src/splash_data.S
     ${HOST}/src/prepare_switch.c
+    ${HOST}/src/saverepair_switch.c
     ${HOST}/src/calltree_switch.c
     ${COMBINER_LIST}
     ${HOST}/src/pgo_switch.c
@@ -761,7 +762,7 @@ if(RESOT_MEMTRACE)
 endif()
 
 nx_generate_nacp(OUTPUT "${CMAKE_BINARY_DIR}/reWW.nacp"
-    NAME "Warrior Within" AUTHOR "Barely A Gamer (port), based on reWW by FulGerNet" VERSION "2.1")
+    NAME "Warrior Within" AUTHOR "Barely A Gamer (port), based on reWW by FulGerNet" VERSION "2.2")
 if(EXISTS "${HOST}/icon.jpg")
     nx_create_nro(reWW NACP "${CMAKE_BINARY_DIR}/reWW.nacp" ICON "${HOST}/icon.jpg")
 else()

@@ -130,6 +130,13 @@ Replace `WarriorWithin.nro` in `SD:/switch/reWW/` with the one from the
 [latest release](https://github.com/barelyagamer/reWW-Switch/releases/latest). Saves, settings and an installed
 HOME-screen icon keep working. Coming from version 1, the first start prepares the shaders once more.
 
+## What's new in version 2.2
+
+- The ending film and the credits have their real sound. Before, the same moment repeated all the way through.
+- No more freeze after the credits.
+- The profile stays intact after the ending. Before, the game could call it damaged, and recovering it cost the unlocked
+  extras. A profile that is already damaged is repaired at the first start, as long as the game has not recovered it yet.
+
 ## What's new in version 2.1
 
 - The Giant Griffin attacks. In versions 1 and 2.0 it could hover in the air forever, and the story could not go on.

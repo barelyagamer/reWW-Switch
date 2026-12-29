@@ -378,6 +378,15 @@ static void kernel_data_init(void)
 
     fprintf(stderr, "  Kernel data exports: initialized at Xbox VA 0x%08X\n",
             XBOX_KERNEL_DATA_BASE);
+    {   /* RE-WW: this page and the stack must lie outside the title's image (XBE header: base +0x104, size +0x10C) */
+        const uint32_t from = BRIDGE_MEM32(0x00010104u), to = from + BRIDGE_MEM32(0x0001010Cu);
+        if (from == 0x00010000u && ((XBOX_KERNEL_DATA_BASE < to && XBOX_KERNEL_DATA_BASE + XBOX_KERNEL_DATA_SIZE > from)
+                                    || (XBOX_STACK_BASE < to && XBOX_STACK_BASE + XBOX_STACK_SIZE > from)))
+            fprintf(stderr, "  *** Kernel data exports (0x%08X) or the stack (0x%08X) lie INSIDE the title's image 0x%08X..0x%08X: "
+                            "the title will write over them ***\n", XBOX_KERNEL_DATA_BASE, (uint32_t)XBOX_STACK_BASE, from, to);
+        else
+            fprintf(stderr, "  Title image 0x%08X..0x%08X: clear of the kernel data and the stack\n", from, to);
+    }
 }
 
 /* ── Per-slot ordinal and bridge function ────────────────── */

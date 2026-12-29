@@ -914,6 +914,10 @@ static void *game_main(void *unused)
     xbox_kernel_init();
     snprintf(save_dir, sizeof save_dir, "%s/saves/%s", s_data_dir, RESOT_TARGET_ID);
     xbox_path_init(s_game_dir, save_dir);
+    {
+        extern void resot_nx_repair_profiles(const char *game_dir, const char *save_dir);
+        resot_nx_repair_profiles(s_game_dir, save_dir);   /* reWW: profiles spoilt by version 2.1 and older (saverepair_switch.c) */
+    }
     xbox_kernel_bridge_init();
 #ifdef RESOT_D3D_DEVICE_GLOBAL
     xbox_Nv2aMirrorFence(RESOT_D3D_DEVICE_GLOBAL, RESOT_D3D_FENCE_ISSUED, RESOT_D3D_FENCE_GPU_PTR);
